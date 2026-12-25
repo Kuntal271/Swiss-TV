@@ -23,7 +23,14 @@ sets the screensaver, disables only the chosen `BLOAT`, compiles speed-profile, 
 
 ## Remote
 Up/Down/Left/Right move focus · OK opens · Hold OK: remove a card / pin, hide, move an app ·
-Home footer links: Search, All apps, Inputs, Settings · Input key → Inputs · Settings key → Quick settings.
+Home links: Search, Ask, All apps, Inputs, Settings · Input key → Inputs · Settings key → Quick settings.
+
+## Ask Gemini
+Google's own Gemini on TV needs Android TV OS 14 and this TV is on 12, so **Ask** on Home is the launcher's own
+sheet on the Gemini API: `GEMINI_KEY=<key from aistudio.google.com> ./setup/setup.sh`. Each question sends Google
+the question, up to four earlier turns, your service names, the country and the date; not your apps or watch history.
+Titles it suggests are looked up in the launcher's own sources, so posters and where-to-watch are not AI-made.
+The remote's mic button still opens Google Assistant (the firmware keeps that key).
 
 ## Gates
 `./gradlew :data:testReleaseUnitTest` (local search < 5 ms) ·

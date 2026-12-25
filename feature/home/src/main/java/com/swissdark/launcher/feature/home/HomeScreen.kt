@@ -68,6 +68,7 @@ class HomeActions(
     val pinApp: (AppEntry) -> Unit,
     val allApps: () -> Unit,
     val search: () -> Unit,
+    val ask: () -> Unit,
     val inputs: () -> Unit,
     val quickSettings: () -> Unit,
     val launcherSettings: () -> Unit = quickSettings,
@@ -77,7 +78,7 @@ class HomeActions(
 class HomeStatus(val deviceName: String, val network: String, val isHome: Boolean, val input: String, val hint: String)
 
 /** Top navigation: glyph + label. Index order = focus order after the content. */
-private val links = listOf("search" to "Search", "grid" to "All apps", "monitor" to "Inputs", "adjustments" to "Settings")
+private val links = listOf("search" to "Search", "sparkles" to "Ask", "grid" to "All apps", "monitor" to "Inputs", "adjustments" to "Settings")
 
 /** Two rows of three, by habit. */
 private const val APP_COLS = 3
@@ -88,7 +89,7 @@ private val APP_TILE_W = 212.dp
 /**
  * Home. One screen for all four times of day: only the wallpaper and the habit ranking change.
  * A press moves one integer; the hero text reads the focused card from the snapshot.
- * Focus order: Continue watching cards, apps, then the four nav buttons in the header.
+ * Focus order: Continue watching cards, apps, then the five nav buttons in the header.
  */
 @Composable
 fun HomeScreen(snapshot: HomeSnapshot, wallpaper: PreparedWallpaper, status: HomeStatus, actions: HomeActions, active: Boolean, entrance: Int = 0, backdropArt: (suspend (ContinueItem) -> android.graphics.Bitmap?)? = null) {
@@ -107,8 +108,9 @@ fun HomeScreen(snapshot: HomeSnapshot, wallpaper: PreparedWallpaper, status: Hom
             i < nUp + nApps -> actions.launchApp(apps[i - nUp])
             else -> when (i - navBase) {
                 0 -> actions.search()
-                1 -> actions.allApps()
-                2 -> actions.inputs()
+                1 -> actions.ask()
+                2 -> actions.allApps()
+                3 -> actions.inputs()
                 else -> actions.quickSettings()
             }
         }
@@ -150,6 +152,8 @@ fun HomeScreen(snapshot: HomeSnapshot, wallpaper: PreparedWallpaper, status: Hom
         else if (e.action != KeyEvent.ACTION_UP) false
         else when (e.keyCode) {
             KeyEvent.KEYCODE_SEARCH -> { actions.search(); true }
+            // Most firmware keeps the mic key for Google Assistant; where it reaches us, it asks here.
+            KeyEvent.KEYCODE_VOICE_ASSIST, KeyEvent.KEYCODE_ASSIST -> { actions.ask(); true }
             KeyEvent.KEYCODE_TV_INPUT -> { actions.inputs(); true }
             KeyEvent.KEYCODE_MENU -> {
                 if (!menuHeld[0]) actions.quickSettings()
@@ -248,7 +252,7 @@ fun HomeScreen(snapshot: HomeSnapshot, wallpaper: PreparedWallpaper, status: Hom
     }
 }
 
-/** Device name and a network glyph on the left, the four nav buttons on the right. */
+/** Device name and a network glyph on the left, the five nav buttons on the right. */
 @Composable
 private fun HomeHeader(focus: FocusScreenState, base: Int, status: HomeStatus) {
     Row(Modifier.fillMaxWidth().bottomRule().padding(bottom = 18.dp), verticalAlignment = Alignment.CenterVertically) {

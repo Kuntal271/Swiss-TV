@@ -92,6 +92,7 @@ class SettingsInfo(
     /** Installed icon packs, package to label. */
     val iconPacks: List<Pair<String, String>> = emptyList(),
     val titleSource: String = "TMDB",                 // "TMDB", "OMDb + TVmaze" or "TVmaze"
+    val gemini: Boolean = false,                      // a Gemini key is stored
 )
 
 @Immutable
@@ -472,6 +473,7 @@ private fun aboutSection(info: SettingsInfo) = SectionContent(0, {}) { _, _ ->
         InfoRow("Home app", if (info.isHome) "This launcher" else "Not set")
         InfoRow("Usage access (habits)", if (info.usageAccess) "Granted" else "Not granted")
         InfoRow("Watch Next", info.watchNext)
+        InfoRow("Ask Gemini", if (info.gemini) "Key stored · questions go to Google" else "No key · setup.sh GEMINI_KEY=…")
         InfoRow(
             "Titles",
             if (info.titleSource == "TMDB") "TMDB" else info.titleSource + " · TMDB key " + if (info.tmdb) "refused or unreachable" else "missing",

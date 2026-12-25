@@ -10,6 +10,7 @@ import com.swissdark.launcher.platform.tv.InputsAdapter
 import com.swissdark.launcher.platform.tv.LaunchAdapter
 import com.swissdark.launcher.platform.tv.NetworkAdapter
 import com.swissdark.launcher.platform.tv.PackagesAdapter
+import com.swissdark.launcher.domain.Providers
 import com.swissdark.launcher.platform.tv.TclSettingsAdapter
 import com.swissdark.launcher.platform.tv.UsageAdapter
 import com.swissdark.launcher.platform.tv.VoiceAdapter
@@ -68,6 +69,9 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String) {
     private val backdropLazy = lazy { BackdropArt(context, tmdb, http, art) { wallpapers.current.value.dim } }
     val backdropArt by backdropLazy
     val search by lazy { SearchEngineImpl(scope, db.dao(), tmdb, apps, settings) }
+    val ask by lazy {
+        GeminiAsk(http, { settings.settings.value.geminiKey }, { settings.settings.value.myServices.mapNotNull { Providers.byKey(it)?.name } }, tmdb, search)
+    }
     val titles by lazy { TitleRepositoryImpl(scope, db.dao(), tmdb, settings) { refresh(RefreshReason.WATCH_NEXT_CHANGED) } }
     val launcher by lazy { AppLauncherImpl(scope, launchAdapter, habits, settings, apps) { refresh(it) }.also { it.watchedOpener = { u -> watched.open(u) } } }
 

@@ -92,7 +92,7 @@ private val genres = listOf("Thriller", "Comedy", "Drama", "Crime", "Documentary
 private fun List<Availability>?.mine(): Availability? =
     this?.firstOrNull { it.inMyPlan && it.kind == Kind.STREAM } ?: this?.firstOrNull { it.kind == Kind.FREE || it.kind == Kind.ADS }
 
-private fun SearchHit.Title.serviceLine(tmdbMode: Boolean = true): Pair<String, Boolean> {
+internal fun SearchHit.Title.serviceLine(tmdbMode: Boolean = true): Pair<String, Boolean> {
     val a = availability ?: return "Checking where to watch…" to false
     val m = a.mine()
     if (m != null) return (when (m.kind) { Kind.FREE, Kind.ADS -> "Free"; else -> "Stream" } + " · " + m.providerName) to true

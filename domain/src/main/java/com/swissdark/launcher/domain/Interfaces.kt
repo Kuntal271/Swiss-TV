@@ -137,3 +137,23 @@ interface AppArt {
     /** [tile] from the cache only: never blocks. */
     fun cachedTile(component: String, width: Int, height: Int, iconPack: String): Bitmap? = null
 }
+
+/** One question to Gemini and what came back. [titles] are real, openable catalogue entries. */
+class AskAnswer(
+    val text: String,
+    val titles: List<SearchHit.Title>,
+    val followUps: List<String>,
+    val sources: List<String>,                     // site names Gemini's web search used
+)
+
+class AskTurn(val question: String, val answer: AskAnswer)
+
+/** [message] is written for the screen. */
+class AskException(message: String) : Exception(message)
+
+interface AskEngine {
+    /** False until a Gemini key is stored (setup.sh GEMINI_KEY=…). */
+    val ready: Boolean
+    /** Throws [AskException] with a message to show. */
+    suspend fun ask(question: String, history: List<AskTurn>): AskAnswer
+}

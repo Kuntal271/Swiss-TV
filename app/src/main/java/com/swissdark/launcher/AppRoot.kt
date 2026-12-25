@@ -27,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
@@ -58,6 +59,9 @@ import com.swissdark.launcher.feature.panels.InputsActions
 import com.swissdark.launcher.feature.panels.InputsPanel
 import com.swissdark.launcher.feature.panels.QuickActions
 import com.swissdark.launcher.feature.panels.QuickSettingsPanel
+import com.swissdark.launcher.feature.search.AskActions
+import com.swissdark.launcher.feature.search.AskOverlay
+import com.swissdark.launcher.feature.search.AskState
 import com.swissdark.launcher.feature.search.SearchActions
 import com.swissdark.launcher.feature.search.SearchScreen
 import com.swissdark.launcher.feature.settings.LauncherSettingsScreen
@@ -73,6 +77,8 @@ sealed interface Route {
     data object Home : Route
     data object AllApps : Route
     data object Search : Route
+    /** Gemini sheet over Home; the conversation lives in AppRoot's AskState. */
+    data object Ask : Route
     data class UpNext(val item: ContinueItem, val position: Int, val total: Int) : Route
     data class Title(val ref: TitleRef, val from: String, val art: String?) : Route
     data object Inputs : Route
@@ -94,6 +100,8 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
     val top = routes.last()
     var message by remember { mutableStateOf<String?>(null) }
     val device = g.status.deviceName
+    val askScope = rememberCoroutineScope()
+    val ask = remember { AskState(g.ask, askScope) }
     val reduce = LocalReduceMotion.current
 
     // Home becomes visible again (first show, or back from another app): Home plays its entrance,
@@ -161,7 +169,8 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
     CompositionLocalProvider(LocalIconPack provides settings.iconPack) {
     Box(Modifier.fillMaxSize().background(Swiss.Ground)) {
         // Home stays drawn until the screen on top has fully covered it, then costs nothing.
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (top == Route.Home || !nav.covered.value) 1f else 0f }) {
+        // The Ask sheet never covers it.
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (top == Route.Home || top == Route.Ask || !nav.covered.value) 1f else 0f }) {
             HomeScreen(
                 snapshot, wallpaper,
                 HomeStatus(device, network, isHome, settings.lastInput ?: "Home", if (top == Route.Home) "Hold OK to remove a card or pin an app" else ""),
@@ -186,6 +195,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                         pinApp = { g.apps.setPinned(it.id, !it.pinned); g.refresh(RefreshReason.SETTINGS_CHANGED) },
                         allApps = { activity.push(Route.AllApps) },
                         search = { activity.push(Route.Search) },
+                        ask = { ask.reset(); activity.push(Route.Ask) },
                         inputs = { activity.push(Route.Inputs) },
                         quickSettings = { activity.push(Route.Quick) },
                         launcherSettings = { activity.push(Route.Settings()) },
@@ -231,6 +241,19 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                             listen = { p, f, e -> activity.listen(p, f, e) },
                             stopListening = { activity.stopListening() },
                             back = { activity.pop() },
+                        )
+                    },
+                    active = active,
+                )
+                Route.Ask -> AskOverlay(
+                    ask,
+                    g.tmdb.label == "TMDB",
+                    remember {
+                        AskActions(
+                            openTitle = { hit, from -> activity.push(Route.Title(hit.ref, from, hit.backdropUrl)) },
+                            listen = { p, f, e -> activity.listen(p, f, e) },
+                            stopListening = { activity.stopListening() },
+                            back = { ask.cancel(); activity.pop() },
                         )
                     },
                     active = active,
@@ -330,6 +353,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                             titleSource = g.tmdb.label,
                             photosPath = "/sdcard/Android/data/${BuildConfig.APPLICATION_ID}/files/photos",
                             iconPacks = remember { g.iconPacks() },
+                            gemini = g.ask.ready,
                         ),
                         device, wallpaper,
                         remember {
@@ -358,7 +382,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
             for (r in listOfNotNull(nav.leaving?.takeIf { it != top }, top.takeIf { it != Route.Home })) key(r) {
                 val isTop = r == top
                 RouteLayer(
-                    panel = r == Route.Quick || r == Route.Inputs,
+                    panel = r == Route.Quick || r == Route.Inputs || r == Route.Ask,
                     entering = isTop,
                     back = nav.back,
                     cut = nav.cut && isTop,
