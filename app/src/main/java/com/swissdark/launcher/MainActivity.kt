@@ -3,7 +3,6 @@ package com.swissdark.launcher
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -29,13 +28,19 @@ class MainActivity : ComponentActivity() {
     private val graph get() = (application as LauncherApp).graph
     val routes = mutableStateListOf<Route>(Route.Home)
     private var started = false
-    private var pendingVoice: ((String) -> Unit)? = null
+    private var pendingVoice: ((String?) -> Unit)? = null
+    private var pendingMic: ((granted: Boolean) -> Unit)? = null
 
-    private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val next = pendingMic
+        pendingMic = null
+        next?.invoke(ok)
+    }
     private val voiceIntent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val text = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-        if (text != null) pendingVoice?.invoke(text)
+        val next = pendingVoice
         pendingVoice = null
+        next?.invoke(text)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,17 +130,25 @@ class MainActivity : ComponentActivity() {
         if (routes.size > 1) routes.removeAt(routes.lastIndex)
     }
 
-    /** SpeechRecognizer in-app; without the mic permission, the system voice UI instead. */
+    /** SpeechRecognizer in-app, asking for the mic the first time; if refused, the system voice UI instead. */
     fun listen(onPartial: (String) -> Unit, onFinal: (String) -> Unit, onEnd: () -> Unit) {
         val voice = graph.voice
         if (voice.available() && voice.hasPermission()) {
             voice.listen(onPartial, { onFinal(it) }, { onEnd() })
             return
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (voice.available()) {
+            pendingMic = { granted ->
+                if (granted) voice.listen(onPartial, onFinal) { onEnd() } else systemVoice(onFinal, onEnd)
+            }
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
         }
-        pendingVoice = { onFinal(it); onEnd() }
+        systemVoice(onFinal, onEnd)
+    }
+
+    private fun systemVoice(onFinal: (String) -> Unit, onEnd: () -> Unit) {
+        pendingVoice = { if (it != null) onFinal(it); onEnd() }
         try {
             voiceIntent.launch(
                 Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -147,7 +160,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun stopListening() = graph.voice.stop()
+    fun stopListening() {
+        pendingMic = null
+        pendingVoice = null
+        graph.voice.stop()
+    }
 
     private companion object {
         const val HIDDEN_REFRESH_MS = 30_000L

@@ -74,6 +74,7 @@ class GeminiTest {
 
     @Test fun failure_badKeyArrivesAs400() {
         assertTrue("key" in GeminiJson.failure(400, """{"error":{"message":"API key not valid. Please pass a valid API key."}}"""))
+        assertTrue(GeminiJson.badKey(400, "API key not valid") && !GeminiJson.badKey(400, "Invalid argument") && !GeminiJson.badKey(429, "quota"))
         assertTrue("400" in GeminiJson.failure(400, """{"error":{"message":"Invalid argument"}}"""))
     }
 }

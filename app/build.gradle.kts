@@ -22,6 +22,7 @@ android {
         versionCode = 1
         versionName = "0.1"
         // Optional: a TMDB v3 key baked in at build time. setup.sh can also push one at runtime.
+        manifestPlaceholders["homeCategory"] = "android.intent.category.HOME"
         buildConfigField("String", "TMDB_KEY", "\"${localProps.getProperty("tmdb.key", "")}\"")
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
     }
@@ -44,6 +45,16 @@ android {
             isDebuggable = false
             proguardFiles("benchmark-rules.pro")
         }
+    }
+
+    // Installs beside the real launcher (own id, own data, never offers itself as Home), so a
+    // change can be tried on the TV without adb: sideload the APK, open it like any app.
+    buildTypes.create("preview") {
+        initWith(buildTypes.getByName("release"))
+        matchingFallbacks += listOf("release")
+        applicationIdSuffix = ".preview"
+        versionNameSuffix = "-preview"
+        manifestPlaceholders["homeCategory"] = "android.intent.category.DEFAULT"
     }
 
     buildFeatures {

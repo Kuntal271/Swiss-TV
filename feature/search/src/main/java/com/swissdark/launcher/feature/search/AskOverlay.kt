@@ -80,11 +80,22 @@ class AskState(private val engine: AskEngine, private val scope: CoroutineScope)
     internal var greeted = false
     private var job: Job? = null
 
-    val ready: Boolean get() = engine.ready
+    /** False = the sheet asks for a key instead: none is stored, or Gemini refused the stored one. */
+    var ready by mutableStateOf(engine.ready)
+        private set
+
+    /** A key was stored; the question that was refused, if any, is asked again. */
+    internal fun keySaved(retry: String) {
+        ready = engine.ready; error = null; question = ""
+        if (retry.isNotEmpty()) ask(retry)
+    }
+
+    internal var refused = ""
+        private set
 
     fun reset() {
         cancel()
-        turns.clear(); question = ""; error = null; greeted = false
+        turns.clear(); question = ""; error = null; greeted = false; refused = ""; ready = engine.ready
     }
 
     fun cancel() {
@@ -101,6 +112,7 @@ class AskState(private val engine: AskEngine, private val scope: CoroutineScope)
                 turns.add(AskTurn(text, engine.ask(text, turns.toList())))
             } catch (e: AskException) {
                 error = e.message
+                if (e.badKey) { refused = text; question = ""; ready = false }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -117,6 +129,7 @@ class AskActions(
     val openTitle: (SearchHit.Title, String) -> Unit,
     val listen: (onPartial: (String) -> Unit, onFinal: (String) -> Unit, onEnd: () -> Unit) -> Unit,
     val stopListening: () -> Unit,
+    val saveKey: (String) -> Unit,
     val back: () -> Unit,
 )
 
@@ -145,7 +158,7 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
         else -> examples
     }
     // Index layout: 0 = field, 1 = mic, then title cards, then chips.
-    val focus = rememberFocusScreen(2 + titles.size + chips.size, initial = if (titles.isNotEmpty()) 2 else 1, active = active)
+    val focus = rememberFocusScreen(2 + titles.size + chips.size, initial = if (titles.isNotEmpty()) 2 else if (state.ready) 1 else 0, active = active)
 
     fun startVoice() {
         if (!state.ready) return
@@ -169,7 +182,6 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
     focus.onClick = click@{ i ->
         when {
             i == 0 -> {
-                if (!state.ready) return@click
                 if (listening) stopVoice()
                 fieldFocus.requestFocus(); keyboard?.show()
             }
@@ -238,10 +250,12 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(onSearch = {
                                     keyboard?.hide(); focusManager.clearFocus()
-                                    state.ask(state.question)
+                                    val typed = state.question.trim()
+                                    if (state.ready) state.ask(typed)
+                                    else if (typed.isNotEmpty()) { actions.saveKey(typed); state.keySaved(state.refused) }
                                 }),
                             )
-                            if (state.question.isEmpty()) T(if (listening) "Say something…" else "Say or type a question…", SwissType.Row44, color = Swiss.Muted, maxLines = 1)
+                            if (state.question.isEmpty()) T(if (!state.ready) "Gemini key…" else if (listening) "Say something…" else "Say or type a question…", SwissType.Row44, color = Swiss.Muted, maxLines = 1)
                         }
                         NavChip(focus, 1, "mic", if (listening) "Mic on" else "Mic")
                     }
@@ -253,7 +267,11 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
                         Column(Modifier.width(Swiss.span(if (titles.isEmpty()) 9 else 5)), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             when {
                                 !state.ready -> T(
-                                    "Add a Gemini key to use this. Get one at aistudio.google.com, then run setup from your computer:\nGEMINI_KEY=… ./setup/setup.sh",
+                                    listOfNotNull(
+                                        state.error,
+                                        "Get a free key at aistudio.google.com on your phone, then press OK on the line above and enter it.",
+                                        "Easiest: open the Google TV app on your phone, use its remote’s keyboard, and paste the key.",
+                                    ).joinToString("\n"),
                                     SwissType.Body,
                                 )
                                 state.busy -> T("Looking into it…", SwissType.Body)

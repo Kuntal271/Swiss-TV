@@ -149,7 +149,7 @@ class AskAnswer(
 class AskTurn(val question: String, val answer: AskAnswer)
 
 /** [message] is written for the screen. */
-class AskException(message: String) : Exception(message)
+class AskException(message: String, val badKey: Boolean = false) : Exception(message)
 
 interface AskEngine {
     /** False until a Gemini key is stored (setup.sh GEMINI_KEY=…). */

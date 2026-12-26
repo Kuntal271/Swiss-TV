@@ -30,6 +30,8 @@ Google's own Gemini on TV needs Android TV OS 14 and this TV is on 12, so **Ask*
 sheet on the Gemini API: `GEMINI_KEY=<key from aistudio.google.com> ./setup/setup.sh`. Each question sends Google
 the question, up to four earlier turns, your service names, the country and the date; not your apps or watch history.
 Titles it suggests are looked up in the launcher's own sources, so posters and where-to-watch are not AI-made.
+The key can also be entered on the TV: open Ask and type or paste it.
+`./gradlew :app:assemblePreview` builds *Swiss Home Preview*, a separate app that installs beside the launcher for trying changes.
 The remote's mic button still opens Google Assistant (the firmware keeps that key).
 
 ## Gates

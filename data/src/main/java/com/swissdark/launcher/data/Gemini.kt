@@ -123,9 +123,12 @@ internal object GeminiJson {
         )
     }
 
-    /** What to show for a failed request; Google sends a bad key as 400, not 401. */
+    /** Google sends a bad key as 400, not 401. */
+    fun badKey(code: Int, body: String): Boolean = code == 401 || code == 403 || (code == 400 && "API key" in body)
+
+    /** What to show for a failed request. */
     fun failure(code: Int, body: String): String = when {
-        code == 401 || code == 403 || (code == 400 && "API key" in body) -> "Gemini refused the key. Run setup again with a new GEMINI_KEY."
+        badKey(code, body) -> "Gemini refused the key."
         code == 429 -> "The Gemini key has reached its limit. Try again later."
         code >= 500 -> "Gemini is busy. Try again in a moment."
         else -> "Gemini couldn’t answer (error $code)."
@@ -187,7 +190,7 @@ class GeminiAsk(
         var (code, body) = send(question, history, search = true)
         // Web search has its own quota (none on some keys): answer without it rather than not at all.
         if (code == 429) send(question, history, search = false).let { code = it.first; body = it.second }
-        if (code !in 200..299) throw AskException(GeminiJson.failure(code, body))
+        if (code !in 200..299) throw AskException(GeminiJson.failure(code, body), GeminiJson.badKey(code, body))
         return body
     }
 

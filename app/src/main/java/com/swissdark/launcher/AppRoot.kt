@@ -173,7 +173,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (top == Route.Home || top == Route.Ask || !nav.covered.value) 1f else 0f }) {
             HomeScreen(
                 snapshot, wallpaper,
-                HomeStatus(device, network, isHome, settings.lastInput ?: "Home", if (top == Route.Home) "Hold OK to remove a card or pin an app" else ""),
+                HomeStatus(device, network, isHome || BuildConfig.BUILD_TYPE == "preview", settings.lastInput ?: "Home", if (top == Route.Home) "Hold OK to remove a card or pin an app" else ""),
                 remember {
                     HomeActions(
                         openItem = { item ->
@@ -253,6 +253,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                             openTitle = { hit, from -> activity.push(Route.Title(hit.ref, from, hit.backdropUrl)) },
                             listen = { p, f, e -> activity.listen(p, f, e) },
                             stopListening = { activity.stopListening() },
+                            saveKey = { k -> g.settings.update { it.copy(geminiKey = k) } },
                             back = { ask.cancel(); activity.pop() },
                         )
                     },
