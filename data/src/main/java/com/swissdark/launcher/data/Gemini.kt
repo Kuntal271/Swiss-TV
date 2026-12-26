@@ -38,7 +38,7 @@ internal data class Suggestion(val name: String, val type: MediaType, val year: 
 
 internal class GeminiReply(val text: String, val titles: List<Suggestion>, val followUps: List<String>, val sources: List<String>)
 
-/** Request and response JSON of generateContent, kept apart from the network for tests. */
+/** Request and response JSON of generateContent. */
 internal object GeminiJson {
     const val MAX_TITLES = 4
     const val MAX_FOLLOW_UPS = 3
@@ -136,8 +136,7 @@ internal object GeminiJson {
 
     /**
      * The catalogue entry Gemini meant: same name (accents and punctuation aside), then the same
-     * kind, then the same year where the catalogue shows one. Null rather than a near miss:
-     * opening the wrong film is worse than showing one fewer.
+     * kind, then the same year where the catalogue shows one. Null rather than a near miss.
      */
     fun match(s: Suggestion, hits: List<SearchHit>): SearchHit.Title? {
         val n = LocalIndex.normalize(s.name)
@@ -151,9 +150,8 @@ internal object GeminiJson {
 }
 
 /**
- * Ask Gemini: the question, the last few turns, the names of the viewer's services, the country
- * and the date go to Google's Gemini API; nothing about apps or watch history does. The titles it
- * names are resolved through the launcher's own sources, so posters and where-to-watch are real.
+ * Asks Gemini. Google gets the question, the last few turns, the names of the viewer's services,
+ * the country and the date; nothing about apps or watch history.
  */
 class GeminiAsk(
     http: OkHttpClient,
@@ -188,7 +186,7 @@ class GeminiAsk(
 
     private suspend fun post(question: String, history: List<AskTurn>): String {
         var (code, body) = send(question, history, search = true)
-        // Web search has its own quota (none on some keys): answer without it rather than not at all.
+        // Web search has its own quota, which is zero on some keys.
         if (code == 429) send(question, history, search = false).let { code = it.first; body = it.second }
         if (code !in 200..299) throw AskException(GeminiJson.failure(code, body), GeminiJson.badKey(code, body))
         return body

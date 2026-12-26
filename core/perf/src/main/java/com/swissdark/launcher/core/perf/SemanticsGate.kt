@@ -6,19 +6,17 @@ import android.view.accessibility.AccessibilityManager
 import androidx.core.view.ViewCompat
 
 /**
- * Compose (1.7) builds and diffs the whole semantics tree after every frame whenever ANY
- * accessibility service is enabled. Our own "keep Home" service (HomeFallbackService, window
- * state events only) counts, and on the TV that work costs ~10 ms of main thread per frame
- * (checkForSemanticsChanges), which alone breaks the D-pad frame budget.
+ * Compose (1.7) diffs the whole semantics tree after every frame whenever any accessibility
+ * service is enabled, about 10 ms of main thread per frame on the TV. Our own HomeFallbackService
+ * counts, though it needs no semantics. When the only enabled services are this app's, this tells
+ * the Compose view's accessibility delegate that there are none; any other service (TalkBack,
+ * Switch Access) leaves the delegate's list untouched.
  *
- * When the only enabled services are this app's own, tell the Compose view's accessibility
- * delegate that none are enabled, so it skips the semantics work. As soon as any other service
- * (TalkBack, Switch Access, ...) is enabled, the delegate's own list is left untouched.
- *
- * The field is kept by core/perf's consumer ProGuard rules. Any failure leaves Compose as it is.
+ * The private field is kept by core/perf's consumer ProGuard rules. If reflection fails, Compose
+ * stays as it is.
  */
 object SemanticsGate {
-    /** Call with the AndroidComposeView (LocalView.current). Returns a detach function. */
+    /** [view] is the AndroidComposeView (LocalView.current). Returns a detach function. */
     fun attach(view: View): () -> Unit {
         val am = view.context.getSystemService(AccessibilityManager::class.java) ?: return NOOP
         val delegate = try { ViewCompat.getAccessibilityDelegate(view) } catch (_: Throwable) { null } ?: return NOOP

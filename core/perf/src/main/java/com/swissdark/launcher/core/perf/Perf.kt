@@ -22,17 +22,13 @@ import androidx.compose.ui.unit.sp
 import androidx.metrics.performance.JankStats
 import androidx.tracing.Trace
 
-/** Named trace sections; the Perfetto queries in the benchmark module look for these names. */
+/** Trace sections. The Perfetto queries in the benchmark module look for these names. */
 object Sections {
-    /**
-     * Async section: from the moment a D-pad key is dispatched to the app until the frame that
-     * shows its result has been rendered and submitted (frame commit). This is the real budget:
-     * handler work + recomposition + layout + record + RenderThread draw (+ the wait for vsync).
-     */
+    /** Async: from a D-pad key's dispatch to the commit of the frame that shows its result. */
     const val NAV_KEY = "nav.key"
-    /** The synchronous part of a D-pad press on the UI thread (lookup, scroll, ring, callbacks). */
+    /** The synchronous part of a D-pad press on the UI thread. */
     const val NAV_DISPATCH = "nav.dispatch"
-    /** The neighbour lookup alone (one array read). */
+    /** The neighbour lookup alone. */
     const val NAV_LOOKUP = "nav.lookup"
     const val SNAPSHOT_BUILD = "snapshot.build"
     const val SNAPSHOT_READ = "snapshot.read"
@@ -52,9 +48,7 @@ inline fun <T> traced(name: String, block: () -> T): T {
 
 /**
  * Key-to-frame latency: from the key event's own timestamp to the commit of the frame that draws
- * the result (ViewTreeObserver frame-commit callback, i.e. rendered and handed to the display).
- * Also emits the async trace section [Sections.NAV_KEY] over the same span (from dispatch).
- * One key in flight at a time; fixed-size ring buffer, no allocation per press.
+ * the result. Also emits [Sections.NAV_KEY]. One key in flight at a time, no allocation per press.
  */
 object KeyLatency {
     private const val N = 60
@@ -69,7 +63,7 @@ object KeyLatency {
 
     private val commit = Runnable { finish(System.nanoTime()) }
 
-    // Fallback before attach(): the start of the next frame.
+    // Before attach(): the start of the next frame.
     private val frameStart = Choreographer.FrameCallback { frameNanos -> finish(frameNanos) }
 
     /** The window's decor view; frame-commit callbacks are registered on it. */
@@ -77,7 +71,7 @@ object KeyLatency {
         this.view = view
     }
 
-    /** Call from the key handler with KeyEvent.eventTime (uptime millis). */
+    /** [eventUptimeMillis] is KeyEvent.eventTime. */
     fun onKey(eventUptimeMillis: Long) {
         if (inFlight) return
         inFlight = true
@@ -87,7 +81,7 @@ object KeyLatency {
         val v = view
         if (v != null && v.isAttachedToWindow) {
             v.viewTreeObserver.registerFrameCommitCallback(commit)
-            // Make sure a frame follows even when the press changed nothing (an edge).
+            // A press at an edge changes nothing, but a frame must follow.
             v.invalidate()
         } else {
             Choreographer.getInstance().postFrameCallback(frameStart)
@@ -109,9 +103,7 @@ object KeyLatency {
 
     fun percentile(p: Float): Int {
         if (count == 0) return 0
-        val copy = samples.copyOf(count)
-        copy.sort()
-        return copy[((count - 1) * p).toInt()]
+        return samples.copyOf(count).apply { sort() }[((count - 1) * p).toInt()]
     }
 
     fun forEach(block: (index: Int, us: Int) -> Unit) {
@@ -120,22 +112,17 @@ object KeyLatency {
 }
 
 object Jank {
-    private var stats: JankStats? = null
     var jankyFrames = 0
         private set
 
     fun install(activity: Activity) {
         KeyLatency.attach(activity.window.decorView)
-        stats = JankStats.createAndTrack(activity.window) { frame ->
+        JankStats.createAndTrack(activity.window) { frame ->
             if (frame.isJank) {
                 jankyFrames++
                 Log.w("SwissPerf", "jank ${frame.frameDurationUiNanos / 1_000_000} ms ${frame.states}")
             }
         }
-    }
-
-    fun setTracking(enabled: Boolean) {
-        stats?.isTrackingEnabled = enabled
     }
 }
 
@@ -164,4 +151,3 @@ fun LatencyOverlay(modifier: Modifier = Modifier) {
         }
     }
 }
-

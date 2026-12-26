@@ -13,39 +13,39 @@ sealed interface LaunchResult {
     data class Failed(val reason: String) : LaunchResult
 }
 
-// :domain — what the UI is allowed to see
 interface HomeRepository {
-    val snapshot: StateFlow<HomeSnapshot>        // never empty after first frame
+    val snapshot: StateFlow<HomeSnapshot>
     suspend fun refresh(reason: RefreshReason)
     fun removeFromUpNext(item: ContinueItem)
-    /** Puts back the card [removeFromUpNext] took away last (a few seconds' undo). False: nothing to undo. */
+    /** Puts back the card [removeFromUpNext] took away in the last few seconds. False: nothing to undo. */
     fun undoRemove(): Boolean = false
 }
 
 interface AppsRepository {
-    val apps: StateFlow<List<AppEntry>>          // every launchable app, hidden included
+    /** Every launchable app, hidden ones included. */
+    val apps: StateFlow<List<AppEntry>>
     fun setPinned(id: AppId, pinned: Boolean)
     fun setHidden(id: AppId, hidden: Boolean)
     fun move(id: AppId, delta: Int)
 }
 
 interface AppLauncher {
-    fun launch(app: AppId): LaunchResult           // main thread, < 1 ms to post intent
+    fun launch(app: AppId): LaunchResult
     fun openTitle(title: TitleRef, service: AppId?, intentUri: String? = null): LaunchResult
     fun openTrailer(youtubeKey: String): LaunchResult
     fun openSystemSettings(): LaunchResult
-    fun openUrl(uri: String, pkg: String? = null): LaunchResult
 }
 
 class PreparedWallpaper(
     val slot: TimeSlot,
     val wallpaper: Wallpaper?,
-    val bitmap: Bitmap?,                          // hardware bitmap, already darkened, 1920x1080
+    /** Hardware bitmap, 1920 × 1080, already darkened by [dim]. */
+    val bitmap: Bitmap?,
     val dim: Float,
 )
 
 interface WallpaperScheduler {
-    val current: StateFlow<PreparedWallpaper>      // already decoded at 1920x1080
+    val current: StateFlow<PreparedWallpaper>
     val catalog: StateFlow<List<Wallpaper>>
     fun slotFor(time: LocalTime): TimeSlot
     fun loadThumbnail(wallpaper: Wallpaper, width: Int, height: Int): Bitmap?
@@ -53,7 +53,8 @@ interface WallpaperScheduler {
 }
 
 interface SearchEngine {
-    fun local(query: String): List<SearchHit>      // synchronous, < 5 ms
+    /** From memory: fast enough to call on the main thread for every key press. */
+    fun local(query: String): List<SearchHit>
     fun remote(query: String): Flow<List<SearchHit>>
     fun recent(): Flow<List<SearchHit.Recent>>
     fun remember(query: String, kind: String)
@@ -62,14 +63,14 @@ interface SearchEngine {
     suspend fun byGenre(genre: String): List<SearchHit>
     suspend fun byPerson(personId: Int): List<SearchHit>
     suspend fun availability(hits: List<SearchHit.Title>): List<SearchHit.Title>
-    /** Where online titles come from right now: "TMDB", "OMDb + TVmaze" or "TVmaze". */
+    /** Who to credit for online titles right now: "TMDB", "OMDb + TVmaze" or "TVmaze". */
     val titleSource: String get() = "TMDB"
 }
 
 interface TitleRepository {
     suspend fun details(ref: TitleRef): TitleDetails?
     fun saveForLater(details: TitleDetails)
-    /** Remembered for naming a later playback (and Search's recent list); never a Continue watching card by itself. */
+    /** Remembered so that a later playback in [service] can be named; never a Continue watching card by itself. */
     fun recordOpened(ref: TitleRef, service: AppId, artUrl: String?)
 }
 
@@ -83,11 +84,12 @@ interface InputsRepository {
     fun switchTo(input: TvInput): LaunchResult
 }
 
-/** Status line data for every screen's header. */
 interface DeviceStatus {
     val deviceName: String
-    val network: StateFlow<String>                 // "Wi-Fi · Connected"
-    val networkName: StateFlow<String>             // "Wi-Fi · MyNetwork"
+    /** "Connected to Wi-Fi". Starts with "Offline" when there is no network. */
+    val network: StateFlow<String>
+    /** "Wi-Fi · MyNetwork", "Ethernet · Wired" or "Not connected". */
+    val networkName: StateFlow<String>
     val isHomeApp: StateFlow<Boolean>
     fun checkHome()
 }
@@ -95,8 +97,8 @@ interface DeviceStatus {
 enum class PictureMode { MOVIE, STANDARD, VIVID, GAME }
 enum class SoundMode { STANDARD, DIALOGUE, NIGHT }
 
+/** TCL keeps picture and sound modes private, so each call opens the TV's own settings page. */
 interface QuickSettingsController {
-    /** TCL keeps picture and sound modes private; each call falls back to opening TCL's own page. */
     fun setPicture(mode: PictureMode): LaunchResult
     fun setSound(mode: SoundMode): LaunchResult
     fun setSleep(minutes: Int): LaunchResult
@@ -105,14 +107,14 @@ interface QuickSettingsController {
     val soundMode: StateFlow<SoundMode?>
 }
 
-/** Map of TMDB provider ids to the packages on this TV. */
+/** Streaming services: their TMDB provider ids and the packages they ship as. */
 object Providers {
     data class Provider(val key: String, val name: String, val tmdbIds: Set<Int>, val packages: List<String>, val color: Long)
 
     val all = listOf(
         Provider("netflix", "Netflix", setOf(8, 175, 1796), listOf("com.netflix.ninja"), 0xFFB20710),
         Provider("prime", "Prime Video", setOf(9, 119, 2100), listOf("com.amazon.amazonvideo.livingroom"), 0xFF0F79AF),
-        // JioHotstar first: the old JioCinema app (com.jio.media.stb.ondemand) may still be installed.
+        // The old JioCinema app (com.jio.media.stb.ondemand) may still be installed; it only points to JioHotstar.
         Provider("jiohotstar", "JioHotstar", setOf(122, 220, 2336), listOf("in.startv.hotstar", "com.jio.media.stb.ondemand"), 0xFF0F1E5A),
         Provider("sonyliv", "SonyLIV", setOf(237), listOf("com.sonyliv"), 0xFF1D1D1D),
         Provider("zee5", "ZEE5", setOf(232), listOf("com.graymatrix.did"), 0xFF6A1B9A),
@@ -122,16 +124,13 @@ object Providers {
         Provider("googletv", "Google TV", setOf(3), listOf("com.google.android.videos"), 0xFF1A73E8),
     )
 
-    /**
-     * Launchable packages on this TV, set by the app list scan. Empty until the first scan: then
-     * [Provider.installedPackage] is the list's first (preferred) package.
-     */
+    /** Launchable packages on this TV, set by the app list scan; empty before the first scan. */
     @Volatile var installed: Set<String> = emptySet()
 
-    /** The provider's first INSTALLED package (else its preferred one). Use this everywhere a package is chosen. */
+    /** The first of the provider's packages that is installed, else its preferred one. */
     val Provider.installedPackage: String get() = installed.let { inst -> packages.firstOrNull { it in inst } ?: packages.first() }
 
-    /** [pkg] mapped to the installed package of the same provider (old JioCinema → JioHotstar). */
+    /** [pkg], or the installed package of the same provider (the old JioCinema becomes JioHotstar). */
     fun resolve(pkg: String): String = byPackage(pkg)?.installedPackage ?: pkg
 
     fun byTmdb(id: Int) = all.firstOrNull { id in it.tmdbIds }
@@ -139,14 +138,14 @@ object Providers {
     fun byKey(key: String) = all.firstOrNull { it.key == key }
 }
 
-/** Pre-sized app banners for cards when a title has no artwork. Cached; safe to call on any thread. */
+/** App artwork at the size it is drawn at. Cached; safe to call on any thread. */
 interface AppArt {
     fun banner(packageName: String, width: Int, height: Int): Bitmap?
 
     /**
-     * 16:9 art for an app tile: the app's TV banner, else its launcher icon (or the chosen icon
-     * pack's) drawn large on its brand colour. Null = no art; draw the glyph. Slow on a miss
-     * (PackageManager, decoding): call it off the main thread. [iconPack] "" = app logos.
+     * 16:9 art for an app tile: the app's TV banner, else its icon drawn large on its brand
+     * colour. An [iconPack] ("" for none) goes first. Null: draw the glyph instead. Slow on a
+     * miss, so call it off the main thread.
      */
     fun tile(component: String, width: Int, height: Int, iconPack: String): Bitmap? = null
 
@@ -159,7 +158,8 @@ class AskAnswer(
     val text: String,
     val titles: List<SearchHit.Title>,
     val followUps: List<String>,
-    val sources: List<String>,                     // site names Gemini's web search used
+    /** Names of the sites Gemini's web search used. */
+    val sources: List<String>,
 )
 
 class AskTurn(val question: String, val answer: AskAnswer)
@@ -168,8 +168,8 @@ class AskTurn(val question: String, val answer: AskAnswer)
 class AskException(message: String, val badKey: Boolean = false) : Exception(message)
 
 interface AskEngine {
-    /** False until a Gemini key is stored (setup.sh GEMINI_KEY=…). */
+    /** False until a Gemini key is stored. */
     val ready: Boolean
-    /** Throws [AskException] with a message to show. */
+    /** Throws [AskException]. */
     suspend fun ask(question: String, history: List<AskTurn>): AskAnswer
 }

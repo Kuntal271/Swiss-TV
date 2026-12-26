@@ -8,19 +8,13 @@ import kotlinx.coroutines.launch
 import android.graphics.Bitmap
 import android.view.accessibility.AccessibilityEvent
 import com.swissdark.launcher.data.DataGraph
-import com.swissdark.launcher.domain.TimeSlot
 import com.swissdark.launcher.feature.screensaver.ComposeDreamService
-import java.time.LocalTime
 
 private val Context.graph: DataGraph get() = (applicationContext as LauncherApp).graph
 
 /** Screensaver: clock over the current slot's wallpaper, undimmed. */
 class SwissDream : ComposeDreamService() {
     override fun wallpaper(): Bitmap? = graph.wallpapers.loadUndimmed()
-    override fun caption(): String {
-        val wp = graph.wallpapers.current.value.wallpaper
-        return (wp?.name ?: TimeSlot.at(LocalTime.now()).label) + if (wp?.is4k == true) " · 4K" else ""
-    }
 }
 
 /** Five minutes before a slot boundary: decode the next wallpaper even if the process was killed. */

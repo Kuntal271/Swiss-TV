@@ -1,35 +1,44 @@
 package com.swissdark.launcher.data
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.os.Build
 import android.provider.Settings
+import com.swissdark.launcher.core.perf.traced
 import com.swissdark.launcher.domain.Cities
+import com.swissdark.launcher.domain.ContinueItem
 import com.swissdark.launcher.domain.DeviceStatus
+import com.swissdark.launcher.domain.LauncherSettings
+import com.swissdark.launcher.domain.Providers
 import com.swissdark.launcher.domain.RefreshReason
 import com.swissdark.launcher.platform.tv.BannerArt
 import com.swissdark.launcher.platform.tv.HomeRoleAdapter
+import com.swissdark.launcher.platform.tv.IconPacks
 import com.swissdark.launcher.platform.tv.InputsAdapter
 import com.swissdark.launcher.platform.tv.LaunchAdapter
 import com.swissdark.launcher.platform.tv.NetworkAdapter
 import com.swissdark.launcher.platform.tv.PackagesAdapter
-import com.swissdark.launcher.domain.Providers
 import com.swissdark.launcher.platform.tv.PowerAdmin
 import com.swissdark.launcher.platform.tv.TclSettingsAdapter
 import com.swissdark.launcher.platform.tv.UsageAdapter
 import com.swissdark.launcher.platform.tv.VoiceAdapter
 import com.swissdark.launcher.platform.tv.WatchNextAdapter
-import com.swissdark.launcher.core.perf.traced
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
-/** Hand-wired object graph. Everything is lazy so cold start touches only what Home draws. */
+/** Everything the app is made of. Lazy, so that a cold start creates only what Home needs. */
 class DataGraph(val context: Context, private val bakedTmdbKey: String, private val bakedGeminiKey: String = "") {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -37,12 +46,10 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
     val packages by lazy { PackagesAdapter(context) }
     val launchAdapter by lazy { LaunchAdapter(context, packages) }
     val usage by lazy { UsageAdapter(context) }
-    /** Power off from the D-pad (device admin, activated by setup.sh). */
     val power by lazy { PowerAdmin(context) }
     val watchNext by lazy { WatchNextAdapter(context) }
-    /** Weather for Home's clock line (open-meteo, no key). Silent when offline. */
     val weather by lazy {
-        WeatherStore(scope, http, java.io.File(context.filesDir, "weather.json")) {
+        WeatherStore(scope, http, File(context.filesDir, "weather.json")) {
             Cities.byKey(settings.settings.value.weatherCity) ?: Cities.all.first()
         }
     }
@@ -62,10 +69,10 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
             .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
-            .cache(okhttp3.Cache(File(context.cacheDir, "http"), 20L * 1024 * 1024))
+            .cache(Cache(File(context.cacheDir, "http"), 20L * 1024 * 1024))
             .build()
     }
-    /** Title provider chain: TMDB when its key works, else OMDb + TVmaze (see TitleSources). */
+
     val tmdb by lazy {
         TitleSources(context, http, { settings.settings.value.tmdbKey.ifBlank { bakedTmdbKey } }, { settings.settings.value.omdbKey })
     }
@@ -75,14 +82,17 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
     val home by lazy { HomeRepositoryImpl(context, scope, settings, apps, habits, usage, watchNext, db.dao(), snapshots, watched) }
     private val wallpapersLazy = lazy { WallpaperSchedulerImpl(context, scope, settings) }
     val wallpapers by wallpapersLazy
-    /** Home's focus backdrop: art for the focused Continue watching card (see BackdropArt). */
-    private val backdropLazy = lazy { BackdropArt(context, tmdb, http, art) { 0f } }
+    private val backdropLazy = lazy { BackdropArt(context, tmdb, http, art) }
     val backdropArt by backdropLazy
-    /** OTA self-update from GitHub Releases (see Updates). */
     val updates by lazy { Updates(context, http, scope) }
     val search by lazy { SearchEngineImpl(scope, db.dao(), tmdb, apps, settings) }
     val ask by lazy {
-        GeminiAsk(http, { settings.settings.value.geminiKey.ifBlank { bakedGeminiKey } }, { settings.settings.value.myServices.mapNotNull { Providers.byKey(it)?.name } }, tmdb, search)
+        GeminiAsk(
+            http,
+            key = { settings.settings.value.geminiKey.ifBlank { bakedGeminiKey } },
+            services = { settings.settings.value.myServices.mapNotNull { Providers.byKey(it)?.name } },
+            titles = tmdb, search = search,
+        )
     }
     val titles by lazy { TitleRepositoryImpl(scope, db.dao(), tmdb, settings) { refresh(RefreshReason.WATCH_NEXT_CHANGED) } }
     val launcher by lazy { AppLauncherImpl(scope, launchAdapter, habits, settings, apps) { refresh(it) }.also { it.watchedOpener = { u -> watched.open(u) } } }
@@ -90,7 +100,7 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
     val status: DeviceStatus by lazy {
         object : DeviceStatus {
             override val deviceName: String =
-                (Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) ?: android.os.Build.MODEL).trim()
+                (Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL).trim()
             override val network: StateFlow<String> get() = this@DataGraph.network.status
             override val networkName: StateFlow<String> get() = this@DataGraph.network.name
             private val home = MutableStateFlow(true)
@@ -102,56 +112,48 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
     }
 
     /**
-     * Cold start: build what the first Home frame reads (settings, the L2 snapshot, the mapped
-     * wallpaper, app banners for Up next) on two background threads while the activity and
-     * Compose are still being created. The lazies are synchronized, so if the first composition
-     * gets there first it simply waits for the remainder instead of doing it all on main.
+     * Creates what Home's first frame reads on two background threads, while the activity is
+     * still starting. The lazies are synchronized: a composition that comes early waits for them.
      */
     fun prewarm(warmImages: (urls: List<String>) -> Unit = {}) {
-        Thread({
-            runCatching { traced("startup.prewarm.wallpaper") { wallpapers.current.value } }
-        }, "prewarm-wallpaper").start()
-        Thread({
-            runCatching { traced("startup.prewarm.home") {
-                val snap = home.snapshot.value
-                status.deviceName
-                val keys = snap.upNext.map { it.artKey }
-                // Banners at the Up next card's decode size (PosterCard default 480 x 270).
-                keys.filter { it.startsWith("banner:") }.forEach { art.banner(it.removePrefix("banner:"), 480, 270) }
-                warmImages(keys.filterNot { it.startsWith("banner:") })
-                warmTiles(snap.apps.map { it.id.component })
-            } }
-        }, "prewarm-home").start()
+        fun background(section: String, block: () -> Unit) = Thread({ runCatching { traced("startup.$section", block) } }, section).start()
+        background("prewarm.wallpaper") { wallpapers.current.value }
+        background("prewarm.home") {
+            val snap = home.snapshot.value
+            status.deviceName
+            val (banners, pictures) = snap.upNext.map { it.artKey }.partition { it.startsWith("banner:") }
+            for (b in banners) art.banner(b.removePrefix("banner:"), CARD_W, CARD_H)
+            warmImages(pictures)
+            warmTiles(snap.apps.map { it.id.component })
+        }
     }
 
-    /** Installed ADW / Nova icon packs, package to label (PackageManager query: call off the hot path). */
-    fun iconPacks(): List<Pair<String, String>> =
-        com.swissdark.launcher.platform.tv.IconPacks.installed(context).map { it.packageName to it.label }
+    /** Installed icon packs, package to label. Asks PackageManager, so not on the main thread. */
+    fun iconPacks(): List<Pair<String, String>> = IconPacks.installed(context).map { it.packageName to it.label }
 
-    /** Tile art (banner or logo on colour) for these components, at the size tiles decode at. */
     private fun warmTiles(components: List<String>) {
         val pack = settings.settings.value.iconPack
         for (c in components) runCatching { art.tile(c, TILE_W, TILE_H, pack) }
     }
 
-    /** The launcher went to the background or the system is short of memory: drop caches. */
+    /** Drops caches when the launcher is hidden. What Home draws stays, unless the system is really short of memory. */
     fun trimMemory(level: Int) {
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            // Keep what Home draws, so coming back from an app never waits on a re-decode.
-            if (artLazy.isInitialized()) runCatching {
-                val snap = home.snapshot.value
-                val comps = snap.apps.mapTo(HashSet()) { it.id.component }
-                val pkgs = comps.mapTo(HashSet()) { it.substringBefore('/') }
-                snap.upNext.forEach { if (it.artKey.startsWith("banner:")) pkgs += it.artKey.removePrefix("banner:") }
-                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) art.trim() else art.trimExcept(comps, pkgs)
-            }
-            if (wallpapersLazy.isInitialized()) wallpapers.trim()
-            if (backdropLazy.isInitialized()) backdropArt.trim()
+        if (level < ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
+        if (artLazy.isInitialized()) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) art.trim() else trimArt()
         }
+        if (wallpapersLazy.isInitialized()) wallpapers.trim()
+        if (backdropLazy.isInitialized()) backdropArt.trim()
     }
 
-    /** TV off / boot: empty Continue watching (LauncherSettings.clearContinueOnOff). */
-    val continueCleaner by lazy {
+    private fun trimArt() {
+        val snap = home.snapshot.value
+        val components = snap.apps.mapTo(HashSet()) { it.id.component }
+        val banners = snap.upNext.map { it.artKey }.filter { it.startsWith("banner:") }.map { it.removePrefix("banner:") }
+        art.trimExcept(components, components.mapTo(HashSet()) { it.substringBefore('/') } + banners)
+    }
+
+    private val continueCleaner by lazy {
         ContinueCleaner({ settings.settings.value.clearContinueOnOff }, object : ContinueCleaner.Ops {
             override suspend fun deleteWatched() = watched.clearAll()
             override suspend fun deleteHistory() = db.dao().clearHistory()
@@ -166,12 +168,9 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
         }
     }
 
-    private val powerWatched = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val powerWatched = AtomicBoolean(false)
 
-    /**
-     * Idempotent. Called from every long-lived entry point (first Home frame, the media listener
-     * binding, boot), so it is registered even when MainActivity never started after boot.
-     */
+    /** Idempotent. Every long-lived entry point calls it, since MainActivity may never start after boot. */
     fun watchPower() {
         if (!powerWatched.compareAndSet(false, true)) return
         PowerEvents(
@@ -189,46 +188,55 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
         scope.launch { home.refresh(reason) }
     }
 
-    /** Only after the first frame: refreshers, receivers, image cache warm-up. */
-    /**
-     * Continue watching cards that show only the app's banner (and Crunchyroll's): look the show or
-     * episode up once, in the background, and give the card its art.
-     */
+    /** Finds art for Continue watching cards that have only a banner, or are named after an episode. */
     private fun watchCardArt() {
         val tried = HashSet<String>()
         scope.launch {
             home.snapshot.collect { snap ->
                 for (item in snap.upNext) {
-                    if (!item.key.startsWith("w:") || item.key.endsWith("|" + WatchedStore.APP_GROUP)) continue
-                    // Crunchyroll and episode-named rows (JioHotstar's "S2 E14 …"): the episode's
-                    // own TVmaze still. Other banner-only cards: the show's art.
+                    if (!item.key.startsWith(HomeRepositoryImpl.WATCHED_KEY) || item.key.endsWith("|" + WatchedStore.APP_GROUP)) continue
+                    // Crunchyroll and JioHotstar publish only the episode's name.
                     val episodeStyle = item.service.packageName == WatchedStore.CRUNCHYROLL ||
                         (item.title == null && item.season != null && item.episode != null)
                     if (!episodeStyle && !item.artKey.startsWith("banner:")) continue
-                    if (!tried.add(item.key + "|" + item.name)) continue
-                    launch {
-                        val key = item.key.removePrefix("w:")
-                        val art = backdropArt.cardArt(item, episodeStyle)
-                        if (art == null) {
-                            // Nothing confident: forget any art a name-collision once stored.
-                            if (episodeStyle) watched.clearShowArt(key)
-                            return@launch
-                        }
-                        // A resolved show ("VisionQuest" behind "No Strings") renames the row, so
-                        // the card and the hero read the series with its episode, not just the name.
-                        if (!art.showName.isNullOrBlank() && !art.showName.equals(item.name, ignoreCase = true)) {
-                            watched.setShowIdentity(key, art.showName, item.name, art.url, art.season, art.episode)
-                        } else {
-                            watched.setShowArt(key, art.url)
-                            // Already renamed: the numbers may still be missing (Crunchyroll).
-                            if (art.season != null && art.episode != null) watched.setEpisodeNumbers(key, art.season!!, art.episode!!)
-                        }
-                    }
+                    if (tried.add(item.key + "|" + item.name)) launch { findCardArt(item, episodeStyle) }
                 }
             }
         }
     }
 
+    private suspend fun findCardArt(item: ContinueItem, episodeStyle: Boolean) {
+        val key = item.key.removePrefix(HomeRepositoryImpl.WATCHED_KEY)
+        val art = backdropArt.cardArt(item, episodeStyle)
+        if (art == null) {
+            // Art stored earlier came from something else with the same name.
+            if (episodeStyle) watched.clearShowArt(key)
+            return
+        }
+        val show = art.showName
+        if (!show.isNullOrBlank() && !show.equals(item.name, ignoreCase = true)) {
+            watched.setShowIdentity(key, show, item.name, art.url, art.season, art.episode)
+            return
+        }
+        watched.setShowArt(key, art.url)
+        val season = art.season
+        val episode = art.episode
+        if (season != null && episode != null) watched.setEpisodeNumbers(key, season, episode)
+    }
+
+    /** Calls [action] whenever what [pick] reads from the settings changes. */
+    private fun <T> onSettingChange(pick: (LauncherSettings) -> T, action: () -> Unit) {
+        scope.launch {
+            var last = pick(settings.settings.value)
+            settings.settings.map(pick).collect {
+                if (it == last) return@collect
+                last = it
+                action()
+            }
+        }
+    }
+
+    /** Refreshers and receivers. Call after the first frame. */
     fun startBackground() {
         network.start()
         watchPower()
@@ -238,18 +246,15 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
             search.rebuildIndex()
         }
         watchNext.observe { refresh(RefreshReason.WATCH_NEXT_CHANGED) }
-        // All apps' tile art, a little after start-up, so the grid opens with every logo cached.
+        fun warmAllTiles() = warmTiles(apps.apps.value.map { it.id.component })
         scope.launch {
-            kotlinx.coroutines.delay(3_000)
-            warmTiles(apps.apps.value.map { it.id.component })
+            delay(3_000)
+            warmAllTiles()
         }
-        scope.launch {
-            var last = settings.settings.value.iconPack
-            settings.settings.collect { s ->
-                if (s.iconPack != last) { last = s.iconPack; warmTiles(apps.apps.value.map { it.id.component }) }
-            }
-        }
-        watched.start()      // media sessions → Up next; a no-op until setup.sh enables the listener
+        onSettingChange({ it.iconPack }) { warmAllTiles() }
+        onSettingChange({ it.wallpaperBySlot to it.dimBySlot }) { wallpapers.refresh() }
+        onSettingChange({ it.weatherCity }) { weather.refreshNow() }
+        watched.start()
         watchCardArt()
         wallpapers.start()
         weather.start()
@@ -258,23 +263,15 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
         search.rebuildIndex()
         status.checkHome()
         DailyRefreshWorker.schedule(context)
-        // Keep the wallpaper in step with its settings (choice and dim per slot),
-        // and fetch the new city's weather the moment the owner picks it.
-        scope.launch {
-            var last = settings.settings.value.let { it.wallpaperBySlot to it.dimBySlot }
-            var lastCity = settings.settings.value.weatherCity
-            settings.settings.collect { s ->
-                val now = s.wallpaperBySlot to s.dimBySlot
-                if (now != last) { last = now; wallpapers.refresh() }
-                if (s.weatherCity != lastCity) { lastCity = s.weatherCity; weather.refreshNow() }
-            }
-        }
     }
 
     companion object {
         @Volatile var instance: DataGraph? = null
-        // Same as core.design TILE_ART_W / TILE_ART_H (data does not depend on the design module).
+
+        // The sizes the design module decodes tiles and Continue watching cards at.
         const val TILE_W = 320
         const val TILE_H = 180
+        private const val CARD_W = 480
+        private const val CARD_H = 270
     }
 }

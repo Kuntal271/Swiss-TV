@@ -13,7 +13,7 @@ An Android TV launcher ("Swiss Dark") built for the owner's TCL TV. This file is
 | Design mockups (one HTML per screen) | `docs/design/project/*.dc.html` + `docs/design/*.jpg` + `canvas.json` (owner's artifact https://claude.ai/artifact/PxaEL81nBQx3igfAiiZmin?sk=lA1dDSbb4ZG1wPOjunY7NQ ) |
 | Agent briefs (rules, safety, test commands) | `docs/agent-briefs/AGENT_BRIEF.md` (read first), `TESTER_BRIEF.md`, `FIX_BRIEF.md` |
 | Screenshots | `docs/screens/` (more in the session scratchpad, which is temporary) |
-| Helper | `docs/tools/ring.py` measures the yellow focus ring in a screenshot (pure Python, no PIL) |
+| Helper | `docs/tools/ring.py` measured the old yellow focus ring in a screenshot; it does not know the new white outline (pure Python, no PIL) |
 | Memory notes (Claude Code) | `/Users/kuntal/.claude/projects/-Users-kuntal/memory/swiss-tv-launcher.md` |
 | Full session transcript | `/Users/kuntal/.claude/projects/-Users-kuntal/b9b65d0b-ed8d-472e-b136-cea1d60964e8.jsonl` |
 
@@ -55,14 +55,14 @@ adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME
 ## 4. Architecture (details in docs/HLD-LLD.md)
 Kotlin + Jetpack Compose, 15 Gradle modules, manual DI (`data/DataGraph.kt`), draw-phase focus (no recomposition on D-pad moves).
 - `core/focus`: `FocusEngine.kt` / `FocusScreen.kt` (geometric neighbours from item rects, `FocusScreenState`, `KeyRouter`, ring drawing, eased `scrollTo`, `ArrayFocusEngine`).
-- `core/design`: tokens, `Type.kt` (Inter variable), `Components.kt` (Header/Footer/NavChip/AppTile/PosterCard), `Motion.kt`, `FocusBackdrop.kt`, `Glyphs.kt`.
+- `core/design`: `docs/DESIGN.md` has the rules. `Tokens.kt` (time-of-day colours), `Type.kt` (Anek Latin), `Motion.kt`, `Stage.kt` (colour and picture wipes), `PosterTitle.kt`, `Focus.kt` (`pickUp`, `inkBlock`), `Choices.kt`, `Components.kt`, `Glyphs.kt`.
 - `core/perf`, `domain` (models, `Providers` list of streaming services), `data`, `platform/tv` (Apps, Launch, Inputs, MediaSessions, TclSettings, Usage, WatchNext), `feature/{home,apps,search,title,panels,settings,screensaver}`, `app` (MainActivity, AppRoot routes, Services, manifest), `benchmark`.
 - Settings are protobuf-like: `domain/Models.kt LauncherSettings`; **append new fields only at the end** (field numbers follow declaration order).
 - Continue watching pipeline: `MediaListenerService` (NotificationListenerService) -> `MediaSessionWatcher` -> `WatchedStore` (Room `watched.db`, `PlaybackGate` for title-less apps) -> `HomeRepositoryImpl.fromWatched` -> Home cards. Metadata: OMDb (owner's key) + TVmaze (+TMDB if a valid key; the owner's TMDB key is invalid). Backdrops: `data/BackdropArt.kt` (TVmaze/OMDb lookup, web-search + TVmaze confirmation for episode-only titles like Crunchyroll, scrims baked into the bitmap, LRU 4).
 - Watch Next provider is signature|privileged: unreadable on this TV.
 
 ## 5. Design decisions (owner-approved)
-- Inter font; header nav (Search / All apps / Inputs / Settings) as icon+label buttons, focused = solid yellow `#F2C230` fill with black text; bottom bar = key hints left, focused item's name right (muted). One focus language: tiles get yellow ring + 1.04 scale, text controls get yellow fill.
+- Look (Dec 2026 redesign, not yet seen on the TV): see `docs/DESIGN.md`. It replaces the earlier black, yellow and Inter look, its header, footer and key hints.
 - Home = clock/date top-left, hero under it, one band: "Continue watching" (left, 3 cards) + "Apps by habit" 2x3 grid (right-aligned). Larger real app logos (readable for the owner's father); icon packs optional.
 - "Continue watching" (renamed from Up next) shows only real watched titles, never bare apps. Netflix/Prime/JioHotstar get title-less progress cards. Cleared when the TV turns off (setting, default on).
 - Focused card's art becomes the Home background (show art from our own lookup; fallback = card art). Crunchyroll card = the episode's TVmaze still; background = show art (Black Clover for "Day of Atonement").

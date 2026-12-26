@@ -9,7 +9,8 @@
         <item name="android:statusBarColor">@color/ground</item>
         <item name="android:navigationBarColor">@color/ground</item>
     </style>
-    <color name="ground">#0A0A0B</color>
+    <color name="ground">#1B1310</color>
+    <color name="icon_paper">#561822</color>
     <color name="focus">#F2C230</color>
     <color name="ink">#EDEDED</color>
 </resources>

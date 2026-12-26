@@ -1,9 +1,6 @@
 package com.swissdark.launcher.domain
 
-/**
- * Cities the Home weather line can show (open-meteo coordinates). The key is stored in
- * settings; the owner picks one in Settings › Home › Weather city.
- */
+/** Cities Home can show the weather for. The key is what settings store. */
 object Cities {
     data class City(val key: String, val name: String, val latitude: Double, val longitude: Double)
 
@@ -22,9 +19,6 @@ object Cities {
 
     fun byKey(key: String): City? = all.firstOrNull { it.key == key }
 
-    /** The next city in the cycle (OK in settings); an unknown key starts at the first. */
-    fun next(key: String): City {
-        val i = all.indexOfFirst { it.key == key }
-        return if (i < 0) all[0] else all[(i + 1) % all.size]
-    }
+    /** The city after [key], wrapping round; an unknown key gives the first. */
+    fun next(key: String): City = all[(all.indexOfFirst { it.key == key } + 1) % all.size]
 }

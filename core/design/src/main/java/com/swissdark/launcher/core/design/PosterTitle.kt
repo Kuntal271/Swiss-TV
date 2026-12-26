@@ -71,8 +71,12 @@ fun PosterTitle(text: String, width: Dp, modifier: Modifier = Modifier, maxLines
                     val a = l.getBoundingBox(start); val b = l.getBoundingBox((end - 1).coerceAtMost(l.getLineEnd(line) - 1).coerceAtLeast(start))
                     val top = l.getLineTop(line) - OVERHANG; val bottom = l.getLineBottom(line) + OVERHANG
                     val p = staggered(t.value, n, total)
-                    if (p > 0f) clipRect(a.left - OVERHANG, top, b.right + OVERHANG, bottom) {
-                        translate(0f, (bottom - top) * (1f - p)) { this@drawWithContent.drawContent() }
+                    val left = a.left - OVERHANG; val right = b.right + OVERHANG
+                    // Clipped twice: the window it rises through, and the word itself, or the line above shows.
+                    if (p > 0f) clipRect(left, top, right, bottom) {
+                        translate(0f, (bottom - top) * (1f - p)) {
+                            clipRect(left, top, right, bottom) { this@drawWithContent.drawContent() }
+                        }
                     }
                     n++
                 }

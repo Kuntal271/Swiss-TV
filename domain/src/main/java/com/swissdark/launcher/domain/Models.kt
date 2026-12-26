@@ -1,12 +1,10 @@
 package com.swissdark.launcher.domain
 
 import androidx.compose.runtime.Immutable
-import kotlinx.collections.immutable.ImmutableList
-import kotlinx.collections.immutable.persistentListOf
 import kotlinx.serialization.Serializable
 import java.time.LocalTime
 
-/** Four wallpaper slots: morning 06–12, afternoon 12–18, evening 18–23, night 23–06. */
+/** The parts of the day, each with its own wallpaper. */
 @Serializable
 enum class TimeSlot(val label: String, val startHour: Int, val endHour: Int) {
     MORNING("Morning", 6, 12),
@@ -38,7 +36,7 @@ value class AppId(val component: String) {
 data class AppEntry(
     val id: AppId,
     val label: String,
-    val icon: String,                   // Tabler glyph id, see :core:design Glyphs
+    val icon: String,                   // glyph id in core:design's Glyphs
     val pinned: Boolean = false,
 )
 
@@ -52,7 +50,7 @@ data class TitleRef(val tmdbId: Int, val type: MediaType, val name: String)
 @Serializable
 enum class ContinueSource { WATCH_NEXT, HISTORY, APP, WATCHED }
 
-/** What another app is playing right now, for Home's small chip. */
+/** What another app is playing right now. */
 @Immutable
 data class NowPlaying(val packageName: String, val title: String? = null)
 
@@ -65,16 +63,17 @@ data class ContinueItem(
     val serviceName: String,
     val name: String,
     val meta: String,
-    val progress: Float?,               // null for new titles
+    val progress: Float?,
     val artKey: String,                 // image url, or "banner:<package>"
     val source: ContinueSource,
     val intentUri: String? = null,      // deep link from Watch Next, if any
     val season: Int? = null,
     val episode: Int? = null,
     val minutesLeft: Int? = null,
-    val subtitle: String? = null,       // WATCHED: episode name (or the YouTube channel)
+    val subtitle: String? = null,       // episode name, or the YouTube channel
 )
 
+/** Not used, but a field of the saved snapshots. */
 @Immutable
 @Serializable
 data class HeroInfo(val label: String, val title: String, val meta: String, val progress: Float?)
@@ -85,7 +84,7 @@ data class HomeSnapshot(
     val version: Long,
     val slot: TimeSlot,
     val upNext: List<ContinueItem>,     // max 3
-    val apps: List<AppEntry>,           // max 6, habit-ordered
+    val apps: List<AppEntry>,           // max 6, most likely first
     val hero: HeroInfo?,
     val habitHour: Int,
 ) {
@@ -135,8 +134,8 @@ data class TitleDetails(
     val availability: List<Availability>,
     val nextEpisodes: List<Episode> = emptyList(),
     val kidsSafe: Boolean = false,
-    val score: String? = null,                         // e.g. "IMDb 9.0"
-    val source: String = "TMDB",                       // credit line: where titles and availability came from
+    val score: String? = null,          // "IMDb 9.0"
+    val source: String = "TMDB",        // who to credit: "TMDB", "OMDb", "TVmaze" or "OMDb + TVmaze"
 )
 
 @Immutable
@@ -150,7 +149,8 @@ sealed interface SearchHit {
         val posterUrl: String?,
         val backdropUrl: String?,
         val meta: String,
-        val availability: List<Availability>?,   // null = not fetched yet
+        /** Null until fetched. */
+        val availability: List<Availability>?,
         val kidsSafe: Boolean,
         val popularity: Double = 0.0,
     ) : SearchHit { override val key get() = "t:" + ref.type + ref.tmdbId }
@@ -173,12 +173,13 @@ data class TvInput(
 @Serializable
 data class Wallpaper(val id: String, val name: String, val file: String, val is4k: Boolean = true)
 
+/** Saved as protobuf, where field numbers follow declaration order: add new fields at the end only. */
 @Immutable
 @Serializable
 data class LauncherSettings(
-    val pinned: List<String> = emptyList(),            // package names, in order
-    val hidden: List<String> = DefaultHidden,          // package names
-    val customOrder: List<String> = emptyList(),       // All apps order (packages) once the user moves something
+    val pinned: List<String> = emptyList(),            // packages, in order
+    val hidden: List<String> = DefaultHidden,          // packages
+    val customOrder: List<String> = emptyList(),       // packages; empty = alphabetical
     val myServices: List<String> = listOf("netflix", "prime", "jiohotstar"),
     val wallpaperBySlot: Map<String, String> = mapOf(
         "MORNING" to "tatra_dawn",
@@ -196,39 +197,19 @@ data class LauncherSettings(
     val sleepMinutes: Int = 0,
     val searchIntentApps: Map<String, Boolean> = emptyMap(),
     val showLatencyOverlay: Boolean = false,
-    // Appended last: protobuf field numbers follow declaration order, so old settings.pb still decodes.
-    val omdbKey: String = "",                          // OMDb key: titles without a working TMDB key
-    val clearContinueOnOff: Boolean = true,            // empty Continue watching when the TV goes to standby / boots
-    val continueClearedAt: Long = 0L,                  // last clear: Watch Next rows engaged before it stay hidden
-    val iconPack: String = "",                         // icon pack package; "" = the apps' own logos
-    val textScale: Float = 1f,                          // Comfort text size: 1f, 1.15f or 1.3f (Settings › Home)
-    val weatherCity: String = "mumbai",                 // Weather on Home: key into Cities
-    val geminiKey: String = "",                        // Gemini API key for Ask; "" = Ask explains how to add one
+    val omdbKey: String = "",
+    val clearContinueOnOff: Boolean = true,            // empty Continue watching on standby and boot
+    val continueClearedAt: Long = 0L,                  // Watch Next rows engaged before this stay hidden
+    val iconPack: String = "",                         // package; "" = the apps' own logos
+    val textScale: Float = 1f,                         // 1f, 1.15f or 1.3f
+    val weatherCity: String = "mumbai",                // key into Cities
+    val geminiKey: String = "",
 )
 
-/** TCL utilities that clutter the app list. Hidden, not disabled; unhide in Launcher settings › Apps. */
+/** TCL utilities that clutter the app list. They can be shown again in settings. */
 val DefaultHidden = listOf(
     "com.tcl.partnercustomizer", "com.tcl.suspension", "com.tcl.waterfall.overseas", "com.tcl.guard",
     "com.tcl.smartalexa", "com.tcl.dashboard", "com.tcl.exhibit", "com.tcl.ocean.instructions",
 )
 
-val EmptyApps: ImmutableList<AppEntry> = persistentListOf()
-
 fun durationText(min: Int): String = if (min >= 60) "${min / 60}h %02dm".format(min % 60) else "$min min"
-
-/** Hero text for an Up next item: shown for whichever card has focus. */
-fun ContinueItem.hero(): HeroInfo {
-    val label = when (source) {
-        ContinueSource.WATCH_NEXT -> "Continue · $serviceName"
-        ContinueSource.HISTORY -> "Back to · $serviceName"
-        ContinueSource.APP -> "Last used"
-        ContinueSource.WATCHED -> "Continue · $serviceName"
-    }
-    val left = minutesLeft
-    val meta = when {
-        season != null && episode != null -> "Season $season · Episode $episode" + (left?.let { " · ${durationText(it)} left" } ?: "")
-        left != null -> "${durationText(left)} left"
-        else -> this.meta
-    }.let { m -> if (source == ContinueSource.WATCHED && subtitle != null) "$subtitle · $m" else m }
-    return HeroInfo(label, name, meta, progress)
-}

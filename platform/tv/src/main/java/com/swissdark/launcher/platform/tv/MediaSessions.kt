@@ -16,10 +16,7 @@ import com.swissdark.launcher.domain.NowPlaying
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/**
- * One reading of another app's media session: what is playing and how far in.
- * Only taken on changes (metadata, play/pause/stop, session gone) and once a minute while playing.
- */
+/** One reading of another app's media session: what is playing and how far in. */
 data class MediaSample(
     val packageName: String,
     val title: String?,
@@ -32,18 +29,15 @@ data class MediaSample(
     val art: Bitmap?,               // ART / DISPLAY_ICON / ALBUM_ART, only when there is no URI
     val positionMs: Long,           // extrapolated to now while playing
     val durationMs: Long,
-    /** What the app itself last reported, before extrapolation: Prime keeps this at 0. */
-    val reportedPositionMs: Long,
+    val reportedPositionMs: Long,   // before extrapolation; Prime Video keeps it at 0
     val playing: Boolean,
     val ended: Boolean,             // STATE_STOPPED or the session went away
-    val sessionActivity: PendingIntent?,
     val atMillis: Long,
 )
 
 /**
- * Watches every app's media sessions. Needs the notification listener [listener] to be enabled
- * (`cmd notification allow_listener …`, see setup.sh); otherwise [start] returns false and nothing
- * happens. All callbacks run on the main looper and only copy a few fields before handing off.
+ * Samples other apps' media sessions: on every change, and every [TICK_MS] while playing. Needs
+ * the notification listener [listener] to be enabled (setup.sh). Main thread only, [sink] included.
  */
 class MediaSessionWatcher(
     private val context: Context,
@@ -53,37 +47,32 @@ class MediaSessionWatcher(
     private val msm = context.getSystemService(MediaSessionManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private val tracked = HashMap<SessionKey, Tracked>()
-    @Volatile var running = false
-        private set
-    @Volatile var status: String = "not started"
-        private set
+    @Volatile private var running = false
 
     private val _nowPlaying = MutableStateFlow<NowPlaying?>(null)
 
-    /** What another app is playing right now (Home's chip). Null when nothing is. */
+    /** Null when no other app is playing. */
     val nowPlaying: StateFlow<NowPlaying?> = _nowPlaying
 
-    private fun updateNowPlaying(hintPkg: String? = null, hintTitle: String? = null) {
-        val playing = tracked.values.firstOrNull { t ->
-            runCatching { t.controller.playbackState?.state == PlaybackState.STATE_PLAYING }.getOrDefault(false)
-        }
+    /** [just]: what the session that has just been sampled says, which saves reading it again over binder. */
+    private fun updateNowPlaying(just: NowPlaying? = null) {
+        val c = tracked.values.map { it.controller }.firstOrNull { remote { it.playbackState }?.state == PlaybackState.STATE_PLAYING }
         _nowPlaying.value = when {
-            playing == null -> null
-            // The session that just emitted is the freshest: reuse its already-read metadata
-            // instead of another binder call on the main looper.
-            playing.controller.packageName == hintPkg && hintPkg != null -> NowPlaying(hintPkg, hintTitle)
-            else -> playing.controller.let { c ->
-                NowPlaying(c.packageName, runCatching { c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) }.getOrNull())
-            }
+            c == null -> null
+            c.packageName == just?.packageName -> just
+            else -> NowPlaying(c.packageName, remote { c.metadata }?.getString(MediaMetadata.METADATA_KEY_TITLE))
         }
     }
+
+    /** For calls into another app's session: a dead one, or one that sends a bad parcel, throws. */
+    private fun <T> remote(call: () -> T?): T? = try { call() } catch (_: Exception) { null }
 
     private data class SessionKey(val pkg: String, val token: Any)
 
     private inner class Tracked(val controller: MediaController) : MediaController.Callback() {
         var lastTitle: String? = null
         var lastState = -1
-        /** Last sample with a title: apps often clear metadata as they stop, before we can read it. */
+        /** The last sample with a title: apps often clear their metadata as they stop. */
         var lastGood: MediaSample? = null
         val tick = object : Runnable {
             override fun run() {
@@ -94,7 +83,9 @@ class MediaSessionWatcher(
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
             val t = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
-            if (t != lastTitle) { lastTitle = t; schedule() }
+            if (t == lastTitle) return
+            lastTitle = t
+            schedule()
         }
 
         override fun onPlaybackStateChanged(state: PlaybackState?) {
@@ -111,8 +102,9 @@ class MediaSessionWatcher(
             untrack(this)
         }
 
-        /** Metadata and state usually change together: one sample a moment later covers both. */
         val pending = Runnable { emit(this, ended = false) }
+
+        /** Metadata and state usually change together: one sample a moment later covers both. */
         fun schedule() {
             main.removeCallbacks(pending)
             main.postDelayed(pending, DEBOUNCE_MS)
@@ -121,47 +113,31 @@ class MediaSessionWatcher(
 
     private val sessionsChanged = MediaSessionManager.OnActiveSessionsChangedListener { list -> sync(list.orEmpty()) }
 
-    /** Safe to call repeatedly. False when the listener is not enabled on this TV. */
+    /** Idempotent. False when the listener is not enabled on this TV. */
     fun start(): Boolean {
         if (running) return true
         return try {
             msm.addOnActiveSessionsChangedListener(sessionsChanged, listener, main)
             running = true
-            status = "listening"
             main.post { sync(activeSessions()) }
             true
-        } catch (e: SecurityException) {
-            status = "no access: enable the notification listener (setup.sh)"
+        } catch (_: SecurityException) {
             false
         }
     }
 
-    fun stop() {
-        if (!running) return
-        running = false
-        try { msm.removeOnActiveSessionsChangedListener(sessionsChanged) } catch (_: Exception) {}
-        main.post {
-            for (t in tracked.values.toList()) { emit(t, ended = false); untrack(t) }
-        }
-    }
+    private fun controller(pkg: String): MediaController? =
+        tracked.values.firstOrNull { it.controller.packageName == pkg }?.controller
 
-    /** The live session's own "open me" intent, while the app keeps it. */
-    fun sessionActivity(pkg: String): PendingIntent? =
-        tracked.values.firstOrNull { it.controller.packageName == pkg }?.controller?.sessionActivity
+    /** The live session's own "open me" intent. Many apps publish none. */
+    fun sessionActivity(pkg: String): PendingIntent? = controller(pkg)?.sessionActivity
 
-    /** True while [pkg] still has a session we are following. */
-    fun isLive(pkg: String): Boolean = tracked.values.any { it.controller.packageName == pkg }
+    fun isLive(pkg: String): Boolean = controller(pkg) != null
 
-    /** Unpause [pkg]'s live session (only if it is paused). Main thread. */
-    fun play(pkg: String): Boolean {
-        val c = tracked.values.firstOrNull { it.controller.packageName == pkg }?.controller ?: return false
-        return try {
-            if (c.playbackState?.state != PlaybackState.STATE_PAUSED) return false
-            c.transportControls.play()
-            true
-        } catch (_: Exception) {
-            false
-        }
+    /** Unpauses [pkg]'s live session. */
+    fun play(pkg: String) {
+        val c = controller(pkg) ?: return
+        remote { if (c.playbackState?.state == PlaybackState.STATE_PAUSED) c.transportControls.play() }
     }
 
     private fun activeSessions(): List<MediaController> = try {
@@ -186,7 +162,9 @@ class MediaSessionWatcher(
             t.schedule()
         }
         for ((k, t) in tracked.entries.toList()) {
-            if (k !in keep) { emit(t, ended = true); untrack(t) }
+            if (k in keep) continue
+            emit(t, ended = true)
+            untrack(t)
         }
         updateNowPlaying()
     }
@@ -194,19 +172,19 @@ class MediaSessionWatcher(
     private fun untrack(t: Tracked) {
         main.removeCallbacks(t.tick)
         main.removeCallbacks(t.pending)
-        try { t.controller.unregisterCallback(t) } catch (_: Exception) {}
+        remote { t.controller.unregisterCallback(t) }
         tracked.entries.removeAll { it.value === t }
         updateNowPlaying()
     }
 
     private fun emit(t: Tracked, ended: Boolean) {
         val c = t.controller
-        val md = try { c.metadata } catch (_: Exception) { null }
-        val st = try { c.playbackState } catch (_: Exception) { null }
+        val md = remote { c.metadata }
+        val st = remote { c.playbackState }
         val now = System.currentTimeMillis()
         var pos = st?.position ?: 0L
         val playing = st?.state == PlaybackState.STATE_PLAYING
-        if (playing && st != null && st.lastPositionUpdateTime > 0) {
+        if (playing && st.lastPositionUpdateTime > 0) {
             pos += ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime) * st.playbackSpeed).toLong()
         }
         fun s(key: String) = md?.getString(key)?.trim()?.takeIf { it.isNotEmpty() }
@@ -228,32 +206,30 @@ class MediaSessionWatcher(
             reportedPositionMs = (st?.position ?: 0L).coerceAtLeast(0L),
             playing = playing,
             ended = ended || st?.state == PlaybackState.STATE_STOPPED,
-            sessionActivity = c.sessionActivity,
             atMillis = now,
         )
-        if (Log.isLoggable(TAG, Log.DEBUG) || DEBUG_LOG) {
+        // Turned on with `adb shell setprop log.tag.SwissMedia DEBUG`.
+        if (Log.isLoggable(TAG, Log.DEBUG)) {
             Log.i(TAG, "${c.packageName} state=${st?.state} pos=${sample.positionMs} raw=${st?.position} actions=${st?.actions} dur=${sample.durationMs} keys=${md?.keySet()?.toList()} " +
                 "title=${sample.title} sub=${sample.subtitle} artist=${sample.artist} album=${sample.album} desc=${sample.description} " +
                 "id=${sample.mediaId} uri=${sample.artUri} bmp=${bmp?.width}x${bmp?.height} activity=${c.sessionActivity != null}")
         }
         val good = t.lastGood
         if (sample.title == null && good != null) {
-            // Metadata cleared on stop: close the last title at where it had got to.
+            // Metadata cleared on stop: close the last title where it had got to.
             t.lastGood = null
-            val pos = if (good.playing) good.positionMs + (now - good.atMillis) else good.positionMs
-            sink(good.copy(positionMs = if (good.durationMs > 0) minOf(pos, good.durationMs) else pos, playing = false, ended = true, atMillis = now))
+            val at = if (good.playing) good.positionMs + (now - good.atMillis) else good.positionMs
+            sink(good.copy(positionMs = if (good.durationMs > 0) minOf(at, good.durationMs) else at, playing = false, ended = true, atMillis = now))
             updateNowPlaying()
             return
         }
         if (sample.title != null) t.lastGood = if (ended) null else sample
         sink(sample)
-        updateNowPlaying(c.packageName, sample.title)
+        updateNowPlaying(NowPlaying(c.packageName, sample.title))
     }
 
     companion object {
         const val TAG = "SwissMedia"
-        /** `adb shell setprop log.tag.SwissMedia DEBUG` also turns this on. */
-        @Volatile var DEBUG_LOG = false
         private const val TICK_MS = 30_000L
         private const val DEBOUNCE_MS = 700L
     }

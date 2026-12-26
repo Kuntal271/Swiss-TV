@@ -1,10 +1,13 @@
 package com.swissdark.launcher.core.focus
 
+import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
@@ -14,29 +17,27 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
-import androidx.tracing.Trace
 import com.swissdark.launcher.core.perf.KeyLatency
 import com.swissdark.launcher.core.perf.Sections
+import com.swissdark.launcher.core.perf.traced
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * One screen's focus: item rects, the precomputed graph, how focused each item is, and the scroll
- * offset. A D-pad press reads one array entry and writes one integer; items restyle themselves
- * from draw-phase floats, so nothing is recomposed or measured.
+ * One screen's focus: where its items are, which one is focused and how far along that is, and
+ * the scroll offset. Items read all of it in the draw phase, so a D-pad press recomposes nothing.
  */
 @Stable
 class FocusScreenState internal constructor(
@@ -50,9 +51,8 @@ class FocusScreenState internal constructor(
     private var rects = FloatArray(count * 4)
     private var scrolls = BooleanArray(count)
     private var seen = BooleanArray(count)
-    /** The live node that registered each index (an item that leaves composition clears only its own slot). */
-    private var owners = arrayOfNulls<Any>(count)
-    /** Every attached focus item, so a count change can re-register them without a remount. */
+    /** The node that registered each index: an item that leaves composition clears only its own slot. */
+    private var owners = arrayOfNulls<FocusItemNode>(count)
     private val live = ArrayList<FocusItemNode>()
     private var dirty = true
 
@@ -79,11 +79,10 @@ class FocusScreenState internal constructor(
         else -> if (cur.intValue < 0 && engine.focused.intValue == index) 1f else 0f
     }
 
-    /** [lift] within 0..1, for colours. */
-    fun focusFraction(index: Int): Float = if (index < 0) 0f else lift(index).coerceIn(0f, 1f)
-
     fun liftState(index: Int): State<Float> = derivedStateOf { lift(index) }
-    fun fractionState(index: Int): State<Float> = derivedStateOf { focusFraction(index) }
+
+    /** [lift] within 0..1, for colours. */
+    fun fractionState(index: Int): State<Float> = derivedStateOf { if (index < 0) 0f else lift(index).coerceIn(0f, 1f) }
 
     /** 0..1 while OK is held down on [index]. */
     fun pressOf(index: Int): Float = if (index == engine.focused.intValue) pressed.floatValue else 0f
@@ -98,20 +97,16 @@ class FocusScreenState internal constructor(
     }
 
     /**
-     * Vertical scroll of the scrolling region. Applied as a canvas translation (draw phase only):
-     * a scroll never measures, places or re-registers anything, and the registered rects of
-     * scrolling items stay in unscrolled layout space.
+     * Vertical scroll of the scrolling region, applied as a canvas translation: the registered
+     * rects of scrolling items stay in unscrolled layout space.
      */
     val scrollY = mutableFloatStateOf(0f)
-    /** Where [scrollY] is heading. Focus geometry uses this; drawing uses the animated [scrollY]. */
+    /** Where [scrollY] is heading. Focus geometry uses this. */
     private var scrollTarget = 0f
     private val scrollAnim = Animatable(0f)
-    private var scrollJob: kotlinx.coroutines.Job? = null
+    private var scrollJob: Job? = null
 
-    /**
-     * Glides the scroll to [y]: an emphasized-decelerate ease for single presses, a short linear
-     * catch-up while a key is held so the list keeps pace with the focus. Draw phase only.
-     */
+    /** Glides to [y]; while a key is [held], in short linear steps that keep pace with the focus. */
     fun scrollTo(y: Float, animate: Boolean = true, held: Boolean = false) {
         if (y == scrollTarget && (scrollJob?.isActive == true || y == scrollY.floatValue)) return
         scrollTarget = y
@@ -122,11 +117,11 @@ class FocusScreenState internal constructor(
         }
         scrollJob = scope.launch {
             scrollAnim.snapTo(scrollY.floatValue)
-            val spec = if (held) tween<Float>(SCROLL_HELD_MS, easing = androidx.compose.animation.core.LinearEasing)
-            else tween(SCROLL_MS, easing = ScrollEasing)
+            val spec = if (held) tween<Float>(SCROLL_HELD_MS, easing = LinearEasing) else tween(SCROLL_MS, easing = ScrollEasing)
             scrollAnim.animateTo(y, spec) { scrollY.floatValue = value }
         }
     }
+
     var viewportTop = 0f
     var viewportBottom = Float.MAX_VALUE
     /** Bottom of the scrolling content (root px, unscrolled); the scroll never goes past it. */
@@ -134,22 +129,19 @@ class FocusScreenState internal constructor(
 
     var onClick: (Int) -> Unit = {}
     var onLongClick: (Int) -> Unit = {}
-    /** No neighbour in that direction. Return true if handled (e.g. moved to another screen part). */
+    /** There is no neighbour in that direction. Return true if handled. */
     var onEdge: (Int, DpadKey) -> Boolean = { _, _ -> false }
     /** Any other key (Back, media, Search, Input). Return true if handled. */
     var onOtherKey: (KeyEvent) -> Boolean = { false }
     var onFocusChanged: (Int) -> Unit = {}
     /**
-     * Runs after the graph picked [to] for a press from [from] in [dir]; returns where focus really
-     * goes (e.g. focus memory, or a row the screen wants kept). Returning [from] = no move.
+     * The graph picked [to] for a press from [from] in [dir]; returns where focus really goes.
+     * Returning [from] means no move.
      */
     var redirect: (from: Int, to: Int, dir: DpadKey) -> Int = { _, to, _ -> to }
-    /**
-     * Scroll only to row starts: the viewport's top edge always sits EDGE above some scrolling
-     * item's top, so no sliver of a row (art cut, label bright) is ever left at the top.
-     */
+    /** Scroll only to row starts, so no sliver of a row is ever left at the top. */
     var snapRows = false
-    /** Scroll back to 0 whenever the focused item is visible there (keeps headings above it whole). */
+    /** Scroll back to 0 whenever the focused item is visible there, so headings above it stay whole. */
     var preferTop = false
     var enabled = true
 
@@ -161,8 +153,7 @@ class FocusScreenState internal constructor(
     fun isFocused(index: Int): State<Boolean> = derivedStateOf { engine.focused.intValue == index }
 
     /**
-     * New item count. Nothing is remounted: the arrays are rebuilt and every live item registers
-     * again from its last coordinates; items that leave composition clear their own slot, and new
+     * New item count. Items that stay composed register again from their last coordinates; new
      * ones register on their first placement.
      */
     fun resize(newCount: Int, keepIndex: Int) {
@@ -177,11 +168,11 @@ class FocusScreenState internal constructor(
         dirty = true
         engine.bind(FocusGraph.EMPTY)
         engine.set(keepIndex.coerceIn(0, (newCount - 1).coerceAtLeast(0)))
-        for (k in live.indices) live[k].reRegister()
+        for (node in live) node.reRegister()
     }
 
     internal fun attach(node: FocusItemNode) {
-        if (!live.contains(node)) live.add(node)
+        if (node !in live) live.add(node)
     }
 
     /** [node] left composition (or moved to another index): clear its slot if it still owns it. */
@@ -189,22 +180,19 @@ class FocusScreenState internal constructor(
         if (detach) live.remove(node)
         if (index < 0 || index >= count || owners[index] !== node) return
         owners[index] = null
-        val o = index * 4
-        rects[o] = 0f; rects[o + 1] = 0f; rects[o + 2] = 0f; rects[o + 3] = 0f
+        rects.fill(0f, index * 4, index * 4 + 4)
         seen[index] = false
         dirty = true
     }
 
-    internal fun register(owner: Any?, index: Int, c: LayoutCoordinates, scrolling: Boolean) {
+    internal fun register(node: FocusItemNode, index: Int, c: LayoutCoordinates, scrolling: Boolean) {
         if (index < 0 || index >= count || !c.isAttached) return
-        if (owner != null) owners[index] = owner
-        // Scrolling is a canvas translation, so layout positions are already unscrolled.
+        owners[index] = node
         val p = c.positionInRoot()
-        val y = p.y
         val o = index * 4
         val w = c.size.width.toFloat(); val h = c.size.height.toFloat()
-        if (rects[o] != p.x || rects[o + 1] != y || rects[o + 2] != w || rects[o + 3] != h) {
-            rects[o] = p.x; rects[o + 1] = y; rects[o + 2] = w; rects[o + 3] = h
+        if (rects[o] != p.x || rects[o + 1] != p.y || rects[o + 2] != w || rects[o + 3] != h) {
+            rects[o] = p.x; rects[o + 1] = p.y; rects[o + 2] = w; rects[o + 3] = h
             dirty = true
         }
         scrolls[index] = scrolling
@@ -228,15 +216,11 @@ class FocusScreenState internal constructor(
     private fun ensureVisible(i: Int, animate: Boolean, held: Boolean) {
         if (!scrolls[i]) return
         val top = rects[i * 4 + 1] - EDGE
-        // Below the focused item keep a peek of the next row, but never scroll past the end of
-        // the content: the last row then sits EDGE above the viewport bottom, so its focus scale
-        // and ring are never clipped.
         val itemBottom = rects[i * 4 + 1] + rects[i * 4 + 3]
+        // contentBottom starts out as MAX_VALUE; halved, adding to it stays finite.
         val maxScroll = (maxOf(contentBottom.coerceAtMost(Float.MAX_VALUE / 2), itemBottom) + EDGE - viewportBottom).coerceAtLeast(0f)
         val bottom = itemBottom + PEEK
         val s = scrollTarget
-        // Everything fits, or (preferTop) this item shows with no scroll at all: stay at the top,
-        // so labels and titles above the first rows are never sliced.
         if (contentBottom <= viewportBottom || (preferTop && itemBottom + EDGE <= viewportBottom)) {
             if (s != 0f) scrollTo(0f, animate, held)
             return
@@ -251,7 +235,7 @@ class FocusScreenState internal constructor(
         scrollTo(y, animate, held)
     }
 
-    /** The smallest row-start scroll ≥ [y] that still shows item [i]'s top (no allocation). */
+    /** The smallest row-start scroll ≥ [y] that still shows item [i]'s top. */
     private fun rowStartAtOrAfter(y: Float, i: Int): Float {
         val limit = rects[i * 4 + 1] - EDGE - viewportTop
         var best = Float.MAX_VALUE
@@ -281,7 +265,7 @@ class FocusScreenState internal constructor(
         }
     }
 
-    /** Entry point for every key. Returns true when consumed. */
+    /** Returns true when the key was consumed. */
     fun handle(e: KeyEvent): Boolean {
         if (!enabled) return false
         val dir = when (e.keyCode) {
@@ -294,60 +278,56 @@ class FocusScreenState internal constructor(
         if (dir != null) {
             if (e.action != KeyEvent.ACTION_DOWN) return true
             KeyLatency.onKey(e.eventTime)
-            Trace.beginSection(Sections.NAV_DISPATCH)
-            try { move(dir, e.repeatCount > 0) } finally { Trace.endSection() }
+            traced(Sections.NAV_DISPATCH) { move(dir, held = e.repeatCount > 0) }
             return true
         }
-        return handleOther(e)
-    }
-
-    private fun move(dir: DpadKey, repeat: Boolean) {
-        ensureGraph()
-        val cur = engine.focused.intValue
-        if (engine.onKey(dir, repeat)) {
-            var next = engine.focused.intValue
-            val r = redirect(cur, next, dir)
-            if (r != next) {
-                if (r < 0 || r >= count || r == cur) { engine.set(cur); return }
-                engine.set(r); next = r
-            }
-            ensureVisible(next, animate = true, held = repeat)
-            // Held keys repeat ~every 50 ms: skip the spring so focus never lags.
-            settle(animate = !repeat)
-            onFocusChanged(next)
-        } else {
-            onEdge(cur, dir)
-        }
-    }
-
-    private fun handleOther(e: KeyEvent): Boolean {
-        when (e.keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                if (e.action == KeyEvent.ACTION_DOWN) {
-                    if (e.repeatCount == 0) {
-                        okDownAt = e.downTime
-                        longFired = false
-                        pressTo(1f)
-                    } else if (!longFired && (e.isLongPress || e.eventTime - e.downTime > 500)) {
-                        longFired = true
-                        release()
-                        onLongClick(engine.focused.intValue)
-                    }
-                } else if (e.action == KeyEvent.ACTION_UP) {
-                    release()
-                    if (okDownAt >= 0 && !longFired) {
-                        recordOrigin(engine.focused.intValue)
-                        onClick(engine.focused.intValue)
-                    }
-                    okDownAt = -1
-                }
-                return true
-            }
+        if (e.keyCode in OK_KEYS) {
+            handleOk(e)
+            return true
         }
         return onOtherKey(e)
     }
 
-    /** Where the clicked item is on screen, so an app started by this click can grow out of it. */
+    private fun move(dir: DpadKey, held: Boolean) {
+        ensureGraph()
+        val from = focused
+        if (!engine.onKey(dir)) {
+            onEdge(from, dir)
+            return
+        }
+        val to = redirect(from, focused, dir)
+        if (to < 0 || to >= count || to == from) {
+            engine.set(from)
+            return
+        }
+        engine.set(to)
+        ensureVisible(to, animate = true, held = held)
+        // Held keys repeat about every 50 ms, faster than the spring.
+        settle(animate = !held)
+        onFocusChanged(to)
+    }
+
+    private fun handleOk(e: KeyEvent) {
+        if (e.action == KeyEvent.ACTION_DOWN) {
+            if (e.repeatCount == 0) {
+                okDownAt = e.downTime
+                longFired = false
+                pressTo(1f)
+            } else if (!longFired && (e.isLongPress || e.eventTime - e.downTime > LONG_PRESS_MS)) {
+                longFired = true
+                release()
+                onLongClick(focused)
+            }
+        } else if (e.action == KeyEvent.ACTION_UP) {
+            release()
+            if (okDownAt >= 0 && !longFired) {
+                recordOrigin(focused)
+                onClick(focused)
+            }
+            okDownAt = -1
+        }
+    }
+
     private fun recordOrigin(i: Int) {
         if (i < 0 || i >= count || !seen[i]) return
         val o = i * 4
@@ -359,19 +339,21 @@ class FocusScreenState internal constructor(
         const val EDGE = 40f
         const val PEEK = 120f
         const val PRESS_MS = 90
+        const val LONG_PRESS_MS = 500
         const val SCROLL_MS = 320
         const val SCROLL_HELD_MS = 90
         val ScrollEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
+        val OK_KEYS = setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
     }
 }
 
-/** Counts Home-key presses that reach the launcher (onNewIntent); Home resets its focus on each. */
+/** Counts Home-key presses while Home is in front; Home resets its focus on each. */
 object HomePress {
     val count = mutableIntStateOf(0)
     fun press() { count.intValue++ }
 }
 
-/** Keys go to the top-most registered screen (panels sit above the screen under them). */
+/** Keys go to the screen registered last: panels sit above the screen under them. */
 object KeyRouter {
     private val stack = ArrayList<FocusScreenState>(4)
 
@@ -411,11 +393,7 @@ private data class FocusItemElement(
     override fun update(node: FocusItemNode) = node.update(state, index, scrolling)
 }
 
-/**
- * A focus item's registration. It registers on every global position change, clears its slot
- * when it leaves composition, and moves its slot when its index changes, so the screen's arrays
- * always match what is composed without remounting anything.
- */
+/** Keeps the screen's arrays matching what is composed: registers on every move, clears its slot when it goes. */
 internal class FocusItemNode(
     private var state: FocusScreenState,
     private var index: Int,
@@ -453,9 +431,8 @@ internal class FocusItemNode(
 }
 
 /**
- * The scrolling region. Its content is measured at full height (never squeezed into the
- * viewport) and scrolled by a canvas translation in its own layer, so a scroll re-records one
- * draw op: nothing recomposes, measures, places or re-registers.
+ * The scrolling region. Its content is measured at full height and scrolled by a canvas
+ * translation in its own layer, so a scroll re-records one draw op.
  */
 fun Modifier.focusScroll(state: FocusScreenState): Modifier =
     this.graphicsLayer()
@@ -467,7 +444,7 @@ fun Modifier.focusScroll(state: FocusScreenState): Modifier =
         .wrapContentHeight(Alignment.Top, unbounded = true)
         .onGloballyPositioned { state.contentBottom = it.positionInRoot().y + it.size.height }
 
-/** Tells the state where the scrolling viewport is (call on the clipping container). */
+/** Tells the state where the scrolling viewport is. Goes on the clipping container. */
 fun Modifier.focusViewport(state: FocusScreenState): Modifier = onGloballyPositioned {
     val p = it.positionInRoot()
     state.viewportTop = p.y
@@ -475,8 +452,8 @@ fun Modifier.focusViewport(state: FocusScreenState): Modifier = onGloballyPositi
 }
 
 /**
- * The on-screen rect (window px) of the item the last OK press clicked. An app launch that follows
- * within a moment takes it to start the app with a scale-up from that item.
+ * Where the item clicked last is on screen (window px), so that an app launched by the click can
+ * grow out of it.
  */
 object LaunchOrigin {
     private val rect = IntArray(4)
@@ -484,12 +461,12 @@ object LaunchOrigin {
 
     fun record(x: Float, y: Float, w: Float, h: Float) {
         rect[0] = x.roundToInt(); rect[1] = y.roundToInt(); rect[2] = w.roundToInt(); rect[3] = h.roundToInt()
-        at = android.os.SystemClock.uptimeMillis()
+        at = SystemClock.uptimeMillis()
     }
 
     /** The rect as x, y, w, h if a click recorded one in the last second; cleared once taken. */
     fun take(): IntArray? {
-        if (at == 0L || android.os.SystemClock.uptimeMillis() - at > 1_000) return null
+        if (at == 0L || SystemClock.uptimeMillis() - at > 1_000) return null
         at = 0L
         return rect.copyOf()
     }

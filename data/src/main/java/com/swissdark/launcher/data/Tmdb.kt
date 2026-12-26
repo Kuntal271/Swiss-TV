@@ -1,5 +1,6 @@
 package com.swissdark.launcher.data
 
+import kotlinx.coroutines.CancellationException
 import com.swissdark.launcher.domain.Availability
 import com.swissdark.launcher.domain.Episode
 import com.swissdark.launcher.domain.Kind
@@ -30,10 +31,8 @@ import java.io.IOException
 class TmdbException(msg: String) : IOException(msg)
 
 /**
- * TMDB REST client, region IN. Titles and artwork: TMDB. Where to watch: JustWatch (via TMDB).
- * One shared OkHttp client, HTTP/2; the connection stays warm while search is open.
- * Host api.tmdb.org: same API as api.themoviedb.org, which some Indian ISPs (Jio) block by DNS.
- * Used through [TitleSources], which falls back to OMDb + TVmaze when the key is missing or refused.
+ * TMDB, region India; its where-to-watch data is JustWatch's. Uses api.tmdb.org because some
+ * Indian ISPs (Jio) block the same API at api.themoviedb.org by DNS.
  */
 class TmdbApi(private val http: OkHttpClient, private val key: () -> String) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -41,10 +40,13 @@ class TmdbApi(private val http: OkHttpClient, private val key: () -> String) {
 
     val hasKey: Boolean get() = key().isNotBlank()
 
+    /** TMDB issues two kinds of key: a short one for the query string and a long bearer token. */
+    private fun isToken(k: String) = k.length > 40
+
     private fun url(path: String, vararg params: Pair<String, String>): HttpUrl {
-        val b = base.newBuilder().addPathSegments(path.trimStart('/'))
+        val b = base.newBuilder().addPathSegments(path)
         val k = key()
-        if (k.length <= 40) b.addQueryParameter("api_key", k)
+        if (!isToken(k)) b.addQueryParameter("api_key", k)
         for ((n, v) in params) b.addQueryParameter(n, v)
         return b.build()
     }
@@ -58,13 +60,13 @@ class TmdbApi(private val http: OkHttpClient, private val key: () -> String) {
 
     private fun request(url: HttpUrl): Request = Request.Builder().url(url).apply {
         val k = key()
-        if (k.length > 40) header("Authorization", "Bearer $k")
+        if (isToken(k)) header("Authorization", "Bearer $k")
         header("Accept", "application/json")
     }.build()
 
     /**
-     * One call to /configuration: true = the key works, false = TMDB refused it (401/403).
-     * Throws IOException when TMDB could not be reached at all (unknown, ask again later).
+     * True when the key works, false when TMDB refuses it. Throws IOException when TMDB could not
+     * be reached, which says nothing about the key.
      */
     suspend fun validate(): Boolean {
         if (!hasKey) return false
@@ -78,109 +80,105 @@ class TmdbApi(private val http: OkHttpClient, private val key: () -> String) {
 
     suspend fun searchMulti(q: String): List<SearchHit> {
         val o = get(url("search/multi", "query" to q, "region" to "IN", "include_adult" to "false", "language" to "en-IN"))
-        return o.arr("results").mapNotNull { hit(it.jsonObject) }
+        return o.objs("results").mapNotNull { hit(it) }
     }
 
     suspend fun trending(daily: Boolean): List<SearchHit.Title> {
         val o = get(url("trending/all/" + if (daily) "day" else "week", "language" to "en-IN"))
-        return o.arr("results").mapNotNull { hit(it.jsonObject) as? SearchHit.Title }
+        return o.objs("results").mapNotNull { hit(it) as? SearchHit.Title }
     }
 
     suspend fun discover(genre: String): List<SearchHit.Title> {
-        val g = Genres.byName[genre] ?: return emptyList()
-        val movies = get(url("discover/movie", "with_genres" to g.first.toString(), "watch_region" to "IN", "sort_by" to "popularity.desc"))
-            .arr("results").mapNotNull { hit(it.jsonObject, MediaType.MOVIE) as? SearchHit.Title }
-        val tv = get(url("discover/tv", "with_genres" to g.second.toString(), "watch_region" to "IN", "sort_by" to "popularity.desc"))
-            .arr("results").mapNotNull { hit(it.jsonObject, MediaType.TV) as? SearchHit.Title }
-        return (movies + tv).sortedByDescending { it.popularity }
+        val (movieGenre, tvGenre) = Genres.byName[genre] ?: return emptyList()
+        return (discover(MediaType.MOVIE, movieGenre) + discover(MediaType.TV, tvGenre)).sortedByDescending { it.popularity }
     }
+
+    private suspend fun discover(type: MediaType, genreId: Int): List<SearchHit.Title> =
+        get(url("discover/${path(type)}", "with_genres" to genreId.toString(), "watch_region" to "IN", "sort_by" to "popularity.desc"))
+            .objs("results").mapNotNull { hit(it, type) as? SearchHit.Title }
 
     suspend fun personCredits(id: Int): List<SearchHit.Title> {
         val o = get(url("person/$id/combined_credits", "language" to "en-IN"))
-        return (o.arr("cast") + o.arr("crew")).mapNotNull { hit(it.jsonObject) as? SearchHit.Title }
+        return (o.objs("cast") + o.objs("crew")).mapNotNull { hit(it) as? SearchHit.Title }
             .distinctBy { it.key }.sortedByDescending { it.popularity }
     }
 
-    suspend fun providers(ref: TitleRef): List<Availability> {
-        val p = if (ref.type == MediaType.MOVIE) "movie" else "tv"
-        return parseProviders(get(url("$p/${ref.tmdbId}/watch/providers")))
-    }
+    private fun path(type: MediaType) = if (type == MediaType.MOVIE) "movie" else "tv"
+
+    suspend fun providers(ref: TitleRef): List<Availability> =
+        parseProviders(get(url("${path(ref.type)}/${ref.tmdbId}/watch/providers")))
 
     suspend fun details(ref: TitleRef): TitleDetails {
-        val p = if (ref.type == MediaType.MOVIE) "movie" else "tv"
-        val extra = if (ref.type == MediaType.MOVIE) "credits,videos,watch/providers,release_dates" else "credits,videos,watch/providers,content_ratings"
-        val o = get(url("$p/${ref.tmdbId}", "append_to_response" to extra, "language" to "en-IN"))
-        val name = o.str("title") ?: o.str("name") ?: ref.name
-        val date = o.str("release_date") ?: o.str("first_air_date")
-        val runtime = o.int("runtime") ?: (o["episode_run_time"] as? JsonArray)?.firstOrNull()?.let { (it as JsonPrimitive).intOrNull }
-        val cast = (o.obj("credits")?.arr("cast").orEmpty().take(3).map {
-            val c = it.jsonObject
-            Person(c.int("id") ?: 0, c.str("name") ?: "", c.str("character") ?: "Actor", "Acting", imageUrl = c.str("profile_path")?.let { p -> img("w185", p) })
-        } + o.obj("credits")?.arr("crew").orEmpty().filter { it.jsonObject.str("job") == "Director" }.take(1).map {
-            val c = it.jsonObject
-            Person(c.int("id") ?: 0, c.str("name") ?: "", "Director", "Directing", imageUrl = c.str("profile_path")?.let { p -> img("w185", p) })
-        }).take(4)
-        val trailer = o.obj("videos")?.arr("results").orEmpty().map { it.jsonObject }
-            .firstOrNull { it.str("site") == "YouTube" && it.str("type") == "Trailer" }?.str("key")
-            ?: o.obj("videos")?.arr("results").orEmpty().map { it.jsonObject }.firstOrNull { it.str("site") == "YouTube" }?.str("key")
-        val rating = if (ref.type == MediaType.MOVIE) {
-            o.obj("release_dates")?.arr("results").orEmpty().map { it.jsonObject }
-                .firstOrNull { it.str("iso_3166_1") == "IN" }?.arr("release_dates").orEmpty()
-                .map { it.jsonObject.str("certification") }.firstOrNull { !it.isNullOrBlank() }
-        } else {
-            o.obj("content_ratings")?.arr("results").orEmpty().map { it.jsonObject }
-                .firstOrNull { it.str("iso_3166_1") == "IN" }?.str("rating")
-        }
-        val genres = o.arr("genres").mapNotNull { it.jsonObject.str("name") }
-        val genreIds = o.arr("genres").mapNotNull { it.jsonObject.int("id") }
-        val lang = o.str("original_language")
-        val nextEps = if (ref.type == MediaType.TV) {
-            val last = o.obj("last_episode_to_air")
-            val s = last?.int("season_number") ?: 1
-            try { season(ref.tmdbId, s) } catch (_: Exception) { emptyList() }
-        } else emptyList()
+        val ratings = if (ref.type == MediaType.MOVIE) "release_dates" else "content_ratings"
+        val o = get(url("${path(ref.type)}/${ref.tmdbId}", "append_to_response" to "credits,videos,watch/providers,$ratings", "language" to "en-IN"))
+        val genres = o.objs("genres")
         return TitleDetails(
-            ref = ref.copy(name = name),
-            year = date?.take(4)?.takeIf { it.isNotBlank() },
-            runtimeMin = runtime,
+            ref = ref.copy(name = o.str("title") ?: o.str("name") ?: ref.name),
+            year = (o.str("release_date") ?: o.str("first_air_date"))?.take(4)?.takeIf { it.isNotBlank() },
+            runtimeMin = o.int("runtime") ?: (o.arr("episode_run_time").firstOrNull() as? JsonPrimitive)?.intOrNull,
             seasons = o.int("number_of_seasons"),
-            ageRating = rating,
+            ageRating = ageRating(o, ref.type),
             synopsis = o.str("overview").orEmpty(),
-            genres = genres,
-            language = Languages.name(lang),
+            genres = genres.mapNotNull { it.str("name") },
+            language = Languages.name(o.str("original_language")),
             backdropUrl = o.str("backdrop_path")?.let { img("w1280", it) },
             posterUrl = o.str("poster_path")?.let { img("w342", it) },
-            cast = cast,
-            trailerKey = trailer,
-            availability = o.obj("watch/providers")?.let { parseProviders(it) }.orEmpty(),
-            nextEpisodes = nextEps,
-            kidsSafe = (o["adult"] as? JsonPrimitive)?.booleanOrNull != true && genreIds.any { it in Genres.kids },
+            cast = o.obj("credits")?.let(::people).orEmpty(),
+            trailerKey = o.obj("videos")?.let(::trailer),
+            availability = o.obj("watch/providers")?.let(::parseProviders).orEmpty(),
+            nextEpisodes = if (ref.type == MediaType.TV) latestSeason(ref.tmdbId, o) else emptyList(),
+            kidsSafe = kidsSafe(o, genres.mapNotNull { it.int("id") }),
         )
     }
 
-    suspend fun season(tvId: Int, season: Int): List<Episode> {
-        val o = get(url("tv/$tvId/season/$season", "language" to "en-IN"))
-        return o.arr("episodes").map {
-            val e = it.jsonObject
-            Episode(season, e.int("episode_number") ?: 0, e.str("name") ?: "", e.int("runtime"), e.str("still_path")?.let { p -> img("w780", p) })
+    /** Three actors and the director. */
+    private fun people(credits: JsonObject): List<Person> {
+        fun person(c: JsonObject, role: String, department: String) =
+            Person(c.int("id") ?: 0, c.str("name") ?: "", role, department, imageUrl = c.str("profile_path")?.let { img("w185", it) })
+        return credits.objs("cast").take(3).map { person(it, it.str("character") ?: "Actor", "Acting") } +
+            credits.objs("crew").filter { it.str("job") == "Director" }.take(1).map { person(it, "Director", "Directing") }
+    }
+
+    private fun trailer(videos: JsonObject): String? {
+        val onYouTube = videos.objs("results").filter { it.str("site") == "YouTube" }
+        return (onYouTube.firstOrNull { it.str("type") == "Trailer" } ?: onYouTube.firstOrNull())?.str("key")
+    }
+
+    private fun ageRating(o: JsonObject, type: MediaType): String? {
+        fun india(k: String) = o.obj(k)?.objs("results").orEmpty().firstOrNull { it.str("iso_3166_1") == "IN" }
+        return if (type == MediaType.TV) india("content_ratings")?.str("rating")
+        else india("release_dates")?.objs("release_dates").orEmpty().map { it.str("certification") }.firstOrNull { !it.isNullOrBlank() }
+    }
+
+    private fun kidsSafe(o: JsonObject, genreIds: List<Int>) =
+        (o["adult"] as? JsonPrimitive)?.booleanOrNull != true && genreIds.any { it in Genres.kids }
+
+    private suspend fun latestSeason(tvId: Int, show: JsonObject): List<Episode> {
+        val season = show.obj("last_episode_to_air")?.int("season_number") ?: 1
+        val o = try {
+            get(url("tv/$tvId/season/$season", "language" to "en-IN"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return o.objs("episodes").map { e ->
+            Episode(season, e.int("episode_number") ?: 0, e.str("name") ?: "", e.int("runtime"), e.str("still_path")?.let { img("w780", it) })
         }
     }
 
     private fun parseProviders(o: JsonObject): List<Availability> {
-        val inn = o.obj("results")?.obj("IN") ?: return emptyList()
-        val out = ArrayList<Availability>()
-        fun add(field: String, kind: Kind) {
-            for (e in inn.arr(field)) {
-                val p = e.jsonObject
-                val id = p.int("provider_id") ?: continue
+        val india = o.obj("results")?.obj("IN") ?: return emptyList()
+        return OFFERS.flatMap { (field, kind) ->
+            india.objs(field).mapNotNull { p ->
+                val id = p.int("provider_id") ?: return@mapNotNull null
                 val known = Providers.byTmdb(id)
-                val pkg = known?.packages?.firstOrNull()
-                out.add(Availability(id, known?.name ?: p.str("provider_name") ?: "?", kind, false, null, pkg, known?.color ?: 0xFF1C1C1E))
+                Availability(
+                    id, known?.name ?: p.str("provider_name") ?: "?", kind, inMyPlan = false, priceInr = null,
+                    packageName = known?.packages?.firstOrNull(), brandColor = known?.color ?: 0xFF1C1C1E,
+                )
             }
-        }
-        add("flatrate", Kind.STREAM); add("free", Kind.FREE); add("ads", Kind.ADS); add("rent", Kind.RENT); add("buy", Kind.BUY)
-        // One row per provider and kind; the same service under two TMDB ids collapses to one.
-        return out.distinctBy { it.providerName to it.kind }
+        }.distinctBy { it.providerName to it.kind } // some services have several TMDB ids
     }
 
     private fun hit(o: JsonObject, forced: MediaType? = null): SearchHit? {
@@ -215,18 +213,20 @@ class TmdbApi(private val http: OkHttpClient, private val key: () -> String) {
             backdropUrl = o.str("backdrop_path")?.let { img("w780", it) },
             meta = meta,
             availability = null,
-            kidsSafe = (o["adult"] as? JsonPrimitive)?.booleanOrNull != true && genreIds.any { it in Genres.kids },
+            kidsSafe = kidsSafe(o, genreIds),
             popularity = (o["popularity"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
         )
     }
 
-    companion object {
-        fun img(size: String, path: String) = "https://image.tmdb.org/t/p/$size$path"
+    private fun img(size: String, path: String) = "https://image.tmdb.org/t/p/$size$path"
+
+    private companion object {
+        val OFFERS = listOf("flatrate" to Kind.STREAM, "free" to Kind.FREE, "ads" to Kind.ADS, "rent" to Kind.RENT, "buy" to Kind.BUY)
     }
 }
 
 object Genres {
-    /** Chip name → (movie genre id, tv genre id). */
+    /** Genre to its TMDB ids for films and for series. */
     val byName = mapOf(
         "Thriller" to (53 to 9648),
         "Comedy" to (35 to 35),
@@ -252,3 +252,4 @@ internal fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.t
 internal fun JsonObject.int(k: String): Int? = (this[k] as? JsonPrimitive)?.intOrNull
 internal fun JsonObject.obj(k: String): JsonObject? = this[k] as? JsonObject
 internal fun JsonObject.arr(k: String): List<JsonElement> = (this[k] as? JsonArray).orEmpty()
+internal fun JsonObject.objs(k: String): List<JsonObject> = arr(k).filterIsInstance<JsonObject>()

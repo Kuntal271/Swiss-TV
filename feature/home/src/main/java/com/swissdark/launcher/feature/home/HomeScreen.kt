@@ -93,12 +93,9 @@ class HomeActions(
 
 @Immutable
 class HomeStatus(
-    val deviceName: String,
     val network: String,
     val isHome: Boolean,
-    val input: String,
-    val hint: String,
-    /** "27° Partly cloudy" from open-meteo; empty when there is none. */
+    /** "27° and partly cloudy" from open-meteo; empty when there is none. */
     val weather: String = "",
 )
 

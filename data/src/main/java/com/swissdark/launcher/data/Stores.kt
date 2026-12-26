@@ -5,6 +5,7 @@ import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.DataStoreFactory
 import androidx.datastore.core.Serializer
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import com.swissdark.launcher.core.perf.Sections
 import com.swissdark.launcher.core.perf.traced
 import com.swissdark.launcher.domain.HomeSnapshot
@@ -38,21 +39,18 @@ private object SettingsSerializer : Serializer<LauncherSettings> {
     }
 }
 
-/**
- * Proto DataStore (protobuf via kotlinx.serialization): pins, hidden apps, services you pay
- * for, wallpaper per slot, dim levels. The in-memory copy is what the UI reads.
- */
+/** The settings, as protobuf in a DataStore. Readers use the in-memory copy. */
 @OptIn(ExperimentalSerializationApi::class)
 class SettingsStore(context: Context, private val scope: CoroutineScope) : SettingsRepository {
     private val file = File(context.filesDir, "settings.pb")
     private val store: DataStore<LauncherSettings> = DataStoreFactory.create(
         serializer = SettingsSerializer,
-        corruptionHandler = androidx.datastore.core.handlers.ReplaceFileCorruptionHandler { LauncherSettings() },
+        corruptionHandler = ReplaceFileCorruptionHandler { LauncherSettings() },
         scope = scope,
         produceFile = { file },
     )
 
-    // First read is synchronous and tiny (< 10 KB), so the first frame has the real settings.
+    // Read on the calling thread (under 10 KB), so that the first frame has the real settings.
     private val _settings = MutableStateFlow(
         try {
             if (file.exists()) ProtoBuf.decodeFromByteArray(LauncherSettings.serializer(), file.readBytes()) else LauncherSettings()
@@ -70,10 +68,7 @@ class SettingsStore(context: Context, private val scope: CoroutineScope) : Setti
     }
 }
 
-/**
- * L2: the last HomeSnapshot as one protobuf file, read through a memory map at cold start.
- * Writes are debounced 2 s after each L1 change.
- */
+/** The last [HomeSnapshot] on disk, for the first frame of a cold start. */
 @OptIn(ExperimentalSerializationApi::class)
 class SnapshotStore(context: Context, private val scope: CoroutineScope) {
     private val file = File(context.filesDir, "home.snapshot.pb")
@@ -101,7 +96,7 @@ class SnapshotStore(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    /** Before standby: the process may be frozen before a debounced write would run. */
+    /** For standby: the process may be frozen before a debounced write would run. */
     fun writeNow(s: HomeSnapshot) {
         pending?.cancel()
         write(s)

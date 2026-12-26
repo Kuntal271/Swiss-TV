@@ -3,28 +3,19 @@ package com.swissdark.launcher
 import android.app.ActivityOptions
 import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.ui.platform.LocalView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import com.swissdark.launcher.core.design.LocalIconPack
-import com.swissdark.launcher.core.design.LocalReduceMotion
-import com.swissdark.launcher.core.design.LocalScreenProgress
-import com.swissdark.launcher.core.design.Motion
-import com.swissdark.launcher.core.design.drawSlide
-import com.swissdark.launcher.core.design.enter
-import com.swissdark.launcher.core.focus.LaunchOrigin
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,20 +23,32 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.swissdark.launcher.core.design.LocalIconPack
+import com.swissdark.launcher.core.design.LocalReduceMotion
+import com.swissdark.launcher.core.design.LocalScreenProgress
+import com.swissdark.launcher.core.design.Motion
 import com.swissdark.launcher.core.design.Swiss
 import com.swissdark.launcher.core.design.SwissType
 import com.swissdark.launcher.core.design.T
-import com.swissdark.launcher.core.design.topRule
+import com.swissdark.launcher.core.design.TileShape
+import com.swissdark.launcher.core.design.Tone
+import com.swissdark.launcher.core.design.dealt
+import com.swissdark.launcher.core.focus.LaunchOrigin
 import com.swissdark.launcher.core.perf.LatencyOverlay
 import com.swissdark.launcher.data.DataGraph
 import com.swissdark.launcher.domain.Availability
 import com.swissdark.launcher.domain.ContinueItem
 import com.swissdark.launcher.domain.ContinueSource
-import com.swissdark.launcher.domain.MediaType
-import kotlinx.coroutines.launch
 import com.swissdark.launcher.domain.LaunchResult
+import com.swissdark.launcher.domain.MediaType
 import com.swissdark.launcher.domain.Providers
 import com.swissdark.launcher.domain.RefreshReason
 import com.swissdark.launcher.domain.SearchHit
@@ -74,7 +77,10 @@ import com.swissdark.launcher.feature.title.TitleActions
 import com.swissdark.launcher.feature.title.TitleDetailsScreen
 import com.swissdark.launcher.feature.title.UpNextActions
 import com.swissdark.launcher.feature.title.UpNextTitleScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface Route {
     data object Home : Route
@@ -82,8 +88,8 @@ sealed interface Route {
     data object Search : Route
     /** Gemini sheet over Home; the conversation lives in AppRoot's AskState. */
     data object Ask : Route
-    data class UpNext(val item: ContinueItem, val position: Int, val total: Int) : Route
-    data class Title(val ref: TitleRef, val from: String, val art: String?) : Route
+    data class UpNext(val item: ContinueItem) : Route
+    data class Title(val ref: TitleRef, val art: String?) : Route
     data object Inputs : Route
     data object Quick : Route
     data class Settings(val section: Int = 1) : Route
@@ -97,6 +103,7 @@ sealed interface Route {
 fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivity) {
     val snapshot by g.home.snapshot.collectAsState()
     val wallpaper by g.wallpapers.current.collectAsState()
+    remember(wallpaper.slot) { Swiss.tone = Tone.of(wallpaper.slot) }
     val settings by g.settings.settings.collectAsState()
     val network by g.status.network.collectAsState()
     val isHome by g.status.isHomeApp.collectAsState()
@@ -106,7 +113,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
     val nowPlayingText = remember(nowPlaying, appsAll) {
         nowPlaying?.let { np ->
             val app = appsAll.firstOrNull { a -> a.id.packageName == np.packageName }?.label ?: np.packageName
-            listOfNotNull(app, np.title?.takeIf { it.isNotBlank() }).joinToString(" — ").takeIf { it.isNotBlank() }
+            listOfNotNull(app, np.title?.takeIf { it.isNotBlank() }).joinToString(", ").takeIf { it.isNotBlank() }
         }
     }
     val top = routes.last()
@@ -115,7 +122,6 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
     var messageMs by remember { mutableStateOf(4_000L) }
     // Until when OK on Home brings back the card just removed.
     val undoUntil = remember { longArrayOf(0L) }
-    val device = g.status.deviceName
     val askScope = rememberCoroutineScope()
     val ask = remember { AskState(g.ask, askScope) }
     val reduce = LocalReduceMotion.current
@@ -150,38 +156,20 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
         onDispose { g.launchAdapter.launchOptions = null }
     }
 
-    // Route transitions. The screen that was on top stays composed (inactive) while it fades out.
     val nav = remember { NavTransition() }
     if (nav.top != top) {
         val old = nav.top
         val cut = reduce || SystemClock.uptimeMillis() - startedAt[0] < 600
         nav.back = routes.size < nav.depth
-        nav.leaving = if (cut || old == Route.Home || old == top) null else old
+        nav.leaving = if (cut || old == Route.Home) null else old
         nav.cut = cut
         nav.top = top
         nav.depth = routes.size
-        // Home shows through only when a screen opens straight over it; page to page cross-fades on the ground.
-        nav.covered.value = cut || old != Route.Home
-        // Fade-through: Home fades out before a page comes in, and back in after a page has gone.
-        // Panels keep Home under their scrim.
-        val oldPage = old != Route.Home && !isPanel(old)
-        nav.homeTarget = if (top == Route.Home || top == Route.Ask || isPanel(top) && old == Route.Home) 1f else 0f
-        nav.homeDelay = if (top == Route.Home && oldPage && !cut) FADE_OUT_MS else 0
-        nav.homeCut = cut
+        nav.covered.value = !overHome(top) && (cut || !overHome(old))
     }
-    LaunchedEffect(top) {
-        val target = nav.homeTarget
-        if (nav.homeA.value == target) return@LaunchedEffect
-        if (nav.homeCut) nav.homeA.snapTo(target)
-        else {
-            if (nav.homeDelay > 0) delay(nav.homeDelay.toLong())
-            nav.homeA.animateTo(target, if (target == 0f) Motion.exit(FADE_OUT_MS) else Motion.enter(Motion.SHORT))
-        }
-    }
-    val leaving = nav.leaving
-    if (leaving != null) {
-        LaunchedEffect(leaving) {
-            delay(Motion.SHORT + 40L)
+    nav.leaving?.let { leaving ->
+        LaunchedEffect(leaving, top) {
+            delay(if (nav.back) LEAVE_MS + 40L else Motion.WIPE + 40L)
             if (nav.leaving == leaving) {
                 nav.leaving = null
                 nav.tick.intValue++
@@ -192,21 +180,19 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
     fun report(r: LaunchResult, what: String) {
         when (r) {
             is LaunchResult.Failed -> message = r.reason
-            LaunchResult.OpenedAppHome -> message = "$what opened its home screen — search for it there"
+            LaunchResult.OpenedAppHome -> message = "$what opened on its own home screen. Search for the title there."
             LaunchResult.Ok -> {}
         }
     }
 
     CompositionLocalProvider(LocalIconPack provides settings.iconPack) {
     Box(Modifier.fillMaxSize().background(Swiss.Ground)) {
-        // Home stays drawn until the screen on top has fully covered it, then costs nothing.
-        // The Ask sheet never covers it.
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (top == Route.Home || top == Route.Ask || !nav.covered.value) nav.homeA.value else 0f }) {
+        // Home stays composed; it is not drawn once a page covers it.
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = if (nav.covered.value) 0f else 1f }) {
             HomeScreen(
                 snapshot, wallpaper,
                 HomeStatus(
-                    device, network, isHome || BuildConfig.BUILD_TYPE == "preview", settings.lastInput ?: "Home",
-                    if (top == Route.Home) "Hold OK to remove a card or pin an app" else "",
+                    network, isHome || BuildConfig.BUILD_TYPE == "preview",
                     weatherNow?.let { "${it.tempC}° and ${it.text.lowercase()}" } ?: "",
                 ),
                 remember {
@@ -216,20 +202,15 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                         undoUntil[0] = 0L
                         if (!g.home.undoRemove()) return false
                         messageMs = 2_000L
-                        message = "Card restored"
+                        message = "It’s back"
                         return true
                     }
-                    fun details(item: ContinueItem) {
-                        val list = g.home.snapshot.value.upNext
-                        activity.push(Route.UpNext(item, list.indexOf(item).coerceAtLeast(0), list.size))
-                    }
+                    fun details(item: ContinueItem) = activity.push(Route.UpNext(item))
                     HomeActions(
                         openItem = { item ->
                             val uri = item.intentUri
                             if (!undone()) when {
-                                // OK = Resume, as the hint says: straight back into what was playing
-                                // (the live session, the video at its position, else the app).
-                                // The title page stays one hold-OK away ("Details").
+                                // Straight back into the live session, the video at its position, else the app.
                                 item.source == ContinueSource.WATCHED ->
                                     if (uri == null || g.launcher.watchedOpener?.invoke(uri) != true) {
                                         report(g.launcher.openTitle(item.title ?: TitleRef(0, MediaType.TV, item.name), item.service), item.serviceName)
@@ -246,14 +227,14 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                             g.home.removeFromUpNext(it)
                             undoUntil[0] = SystemClock.uptimeMillis() + 5_000L
                             messageMs = 5_000L
-                            message = "Removed “${it.name}” · OK to undo"
+                            message = "Removed ${it.name}. Press OK to bring it back."
                         },
                         details = { details(it) },
                         restart = { android.os.Process.killProcess(android.os.Process.myPid()) },
                         powerOff = {
                             if (!g.power.lockNow()) {
                                 messageMs = 5_000L
-                                message = "Power off needs its device admin — run setup.sh once"
+                                message = "Swiss Home isn’t allowed to turn the TV off yet. Run setup again to allow it."
                             }
                         },
                         launchApp = { if (!undone()) report(g.launcher.launch(it.id), it.label) },
@@ -268,7 +249,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                 },
                 active = top == Route.Home,
                 entrance = homeEntrance,
-                backdropArt = remember { { item -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { g.backdropArt.bitmapFor(item) } } },
+                backdropArt = remember { { item -> withContext(Dispatchers.Default) { g.backdropArt.bitmapFor(item) } } },
                 nowPlaying = nowPlayingText,
             )
         }
@@ -282,7 +263,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                     val hidden = settings.hidden.toHashSet()
                     val shown = all.filter { it.id.packageName !in hidden }
                     AllAppsScreen(
-                        shown, all.size - shown.size, settings.customOrder.isNotEmpty(), device, wallpaper,
+                        shown, all.size - shown.size,
                         remember {
                             AllAppsActions(
                                 launch = { report(g.launcher.launch(it.id), it.label) },
@@ -299,11 +280,10 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                     g.search,
                     settings.myServices.mapNotNull { Providers.byKey(it)?.name },
                     g.tmdb.hasKey,
-                    device, wallpaper,
                     remember {
                         SearchActions(
                             launchApp = { report(g.launcher.launch(it.id), it.label) },
-                            openTitle = { hit: SearchHit.Title, from -> activity.push(Route.Title(hit.ref, from, hit.backdropUrl)) },
+                            openTitle = { hit: SearchHit.Title, _ -> activity.push(Route.Title(hit.ref, hit.backdropUrl)) },
                             listen = { p, f, e -> activity.listen(p, f, e) },
                             stopListening = { activity.stopListening() },
                             back = { activity.pop() },
@@ -316,7 +296,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                     g.tmdb.label == "TMDB",
                     remember {
                         AskActions(
-                            openTitle = { hit, from -> activity.push(Route.Title(hit.ref, from, hit.backdropUrl)) },
+                            openTitle = { hit, _ -> activity.push(Route.Title(hit.ref, hit.backdropUrl)) },
                             listen = { p, f, e -> activity.listen(p, f, e) },
                             stopListening = { activity.stopListening() },
                             saveKey = { k -> g.settings.update { it.copy(geminiKey = k) } },
@@ -330,22 +310,22 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                     var details by remember(item.key) { mutableStateOf<TitleDetails?>(null) }
                     LaunchedEffect(item.key) { item.title?.let { details = g.titles.details(it) } }
                     UpNextTitleScreen(
-                        item, r.position, r.total, details, device,
+                        item, details,
                         UpNextActions(
                             resume = {
                                 val res = if (item.isAppOnly()) g.launcher.launch(item.service)
-                                else g.launcher.openTitle(item.title ?: TitleRef(0, com.swissdark.launcher.domain.MediaType.TV, item.name), item.service, item.intentUri)
+                                else g.launcher.openTitle(item.title ?: TitleRef(0, MediaType.TV, item.name), item.service, item.intentUri)
                                 report(res, item.serviceName)
                             },
                             remove = { g.home.removeFromUpNext(item); activity.pop() },
-                            openEpisode = { report(g.launcher.openTitle(item.title ?: TitleRef(0, com.swissdark.launcher.domain.MediaType.TV, item.name), item.service), item.serviceName) },
+                            openEpisode = { report(g.launcher.openTitle(item.title ?: TitleRef(0, MediaType.TV, item.name), item.service), item.serviceName) },
                             back = { activity.pop() },
                         ),
                         active = active,
                     )
                 }
                 is Route.Title -> {
-                    val titleScope = androidx.compose.runtime.rememberCoroutineScope()
+                    val titleScope = rememberCoroutineScope()
                     var details by remember(r.ref) { mutableStateOf<TitleDetails?>(null) }
                     var failed by remember(r.ref) { mutableStateOf(false) }
                     var saved by remember(r.ref) { mutableStateOf(false) }
@@ -354,7 +334,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                         failed = details == null
                     }
                     TitleDetailsScreen(
-                        r.ref, details, failed, r.from, saved, device,
+                        r.ref, details, failed, saved,
                         TitleActions(
                             watch = { a: Availability ->
                                 val pkg = a.packageName
@@ -367,12 +347,12 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                                     if (res !is LaunchResult.OpenedAppHome) report(res, a.providerName)
                                 }
                                 if (app == null) {
-                                    message = "${a.providerName} isn’t installed — opening Play Store"
+                                    message = "${a.providerName} isn’t installed. Opening the Play Store."
                                     pkg?.let { activity.openPlayStore(it) }
                                 } else if (!g.launcher.opensTitles(app.id.packageName)) {
                                     // Netflix, Prime Video, JioHotstar take no search: say so before handing off.
                                     messageMs = 2_500L
-                                    message = "${a.providerName} opens on its home — search “${ref.name}” there"
+                                    message = "${a.providerName} opens on its own home screen. Search for ${ref.name} there."
                                     titleScope.launch { delay(2_500); go() }
                                 } else go()
                             },
@@ -386,7 +366,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                 Route.Inputs -> {
                     val inputs = remember { g.inputs.inputs() }
                     InputsPanel(
-                        inputs, settings.lastInput, wallpaper,
+                        inputs, settings.lastInput,
                         InputsActions(
                             switchTo = { inp ->
                                 g.settings.update { it.copy(lastInput = inp.label) }
@@ -402,12 +382,12 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                     val snd by g.quickSettings.soundMode.collectAsState()
                     val netName by g.status.networkName.collectAsState()
                     QuickSettingsPanel(
-                        pic, snd, settings.sleepMinutes, netName, "Home", wallpaper,
+                        pic, snd, settings.sleepMinutes, netName,
                         QuickActions(
-                            picture = { report(g.quickSettings.setPicture(it), "TCL picture settings") },
-                            sound = { report(g.quickSettings.setSound(it), "TCL sound settings") },
-                            sleep = { m -> g.settings.update { it.copy(sleepMinutes = m) }; report(g.quickSettings.setSleep(m), "TCL sleep timer") },
-                            pictureOff = { report(g.quickSettings.pictureOff(), "TCL settings") },
+                            picture = { report(g.quickSettings.setPicture(it), "Picture settings") },
+                            sound = { report(g.quickSettings.setSound(it), "Sound settings") },
+                            sleep = { m -> g.settings.update { it.copy(sleepMinutes = m) }; report(g.quickSettings.setSleep(m), "The sleep timer") },
+                            pictureOff = { report(g.quickSettings.pictureOff(), "Settings") },
                             allSettings = { report(g.launcher.openSystemSettings(), "Settings") },
                             launcherSettings = { activity.push(Route.Settings()) },
                             back = { activity.pop() },
@@ -425,14 +405,10 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                             version = BuildConfig.VERSION_NAME,
                             isHome = isHome,
                             usageAccess = g.usage.hasAccess(),
-                            watchNext = g.home.watchNextStatus,
-                            tmdb = g.settings.settings.value.tmdbKey.isNotBlank() || BuildConfig.TMDB_KEY.isNotBlank(),
                             titleSource = g.tmdb.label,
-                            photosPath = "/sdcard/Android/data/${BuildConfig.APPLICATION_ID}/files/photos",
                             iconPacks = remember { g.iconPacks() },
                             gemini = g.ask.ready,
                         ),
-                        device, wallpaper,
                         remember {
                             SettingsActions(
                                 update = { t ->
@@ -450,23 +426,24 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                         active = active,
                         initialSection = r.section,
                         updateLabel = updateLabel,
-                        backTo = if (routes.getOrNull(routes.size - 2) == Route.Quick) "Quick settings" else "Home",
                     )
                 }
             }
         }
 
-        // Own restart scope: dropping the faded-out screen recomposes only this part, not Home.
+        // Own restart scope: dropping the screen that left recomposes only this part, not Home.
         Scope {
             nav.tick.intValue
-            for (r in listOfNotNull(nav.leaving?.takeIf { it != top }, top.takeIf { it != Route.Home })) key(r) {
+            val leaving = nav.leaving?.takeIf { it != top }
+            val current = top.takeIf { it != Route.Home }
+            // Going back, the page that leaves is on top and uncovers the one below it.
+            for (r in if (nav.back) listOfNotNull(current, leaving) else listOfNotNull(leaving, current)) key(r) {
                 val isTop = r == top
                 RouteLayer(
                     panel = isPanel(r),
-                    entering = isTop,
-                    back = nav.back,
-                    cut = nav.cut && isTop,
-                    onCovered = { if (isTop) nav.covered.value = true },
+                    shown = isTop || !nav.back,
+                    wipeIn = isTop && !nav.back && !nav.cut,
+                    onCovered = { if (isTop && !overHome(r)) nav.covered.value = true },
                 ) {
                     RouteScreen(r, isTop)
                 }
@@ -477,91 +454,78 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
             LatencyOverlay(Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 8.dp))
         }
 
-        // Message bar: slides up and fades in, fades out after four seconds.
         val msg = message
-        val msgP = remember { Animatable(0f) }
+        val rise = remember { Animatable(0f) }
         var shown by remember { mutableStateOf<String?>(null) }
         if (msg != null) {
             LaunchedEffect(msg) {
                 shown = msg
-                if (reduce) msgP.snapTo(1f) else msgP.animateTo(1f, Motion.enter(Motion.MEDIUM))
+                if (reduce) rise.snapTo(1f) else rise.animateTo(1f, Motion.bounce())
                 delay(messageMs)
-                if (reduce) msgP.snapTo(0f) else msgP.animateTo(0f, Motion.exit(Motion.SHORT))
+                if (reduce) rise.snapTo(0f) else rise.animateTo(0f, Motion.leave())
                 message = null
                 shown = null
                 messageMs = 4_000L
             }
         }
-        shown?.let { text ->
-            T(
-                text, SwissType.Footer,
-                Modifier.align(Alignment.BottomCenter).padding(bottom = 140.dp).enter({ msgP.value }, dy = 24f)
-                    .background(Swiss.Panel).topRule(4.dp, Swiss.Focus)
-                    .padding(horizontal = 32.dp, vertical = 18.dp),
-            )
+        shown?.let {
+            Box(
+                Modifier.align(Alignment.BottomStart).padding(start = Swiss.MARGIN_X.dp, bottom = Swiss.MARGIN_Y.dp)
+                    .dealt({ rise.value }, dy = 200f)
+                    .background(Swiss.Ink, TileShape).padding(horizontal = 32.dp, vertical = 22.dp),
+            ) { T(it, SwissType.Row, color = Swiss.Shade, maxLines = 2) }
         }
     }
     }
 }
 
-/** Bookkeeping for route transitions; plain fields are written during composition only. */
+/** Route transition state. The plain fields are written during composition only. */
 private class NavTransition {
     var top: Route = Route.Home
     var depth = 1
     var leaving: Route? = null
     var back = false
     var cut = true
-    /** The top screen has finished entering and hides Home completely. */
-    val covered = mutableStateOf(true)
-    /** Home's own alpha for fade-through (pages) — panels leave it at 1. */
-    val homeA = Animatable(1f)
-    var homeTarget = 1f
-    var homeDelay = 0
-    var homeCut = true
+    /** A page hides Home completely. */
+    val covered = mutableStateOf(false)
     val tick = mutableIntStateOf(0)
 }
 
 /**
- * One route's layer. Pages fade in with a 32 px slide (from the right going forward, from the
- * left going back) and fade out the opposite way. Panels provide their progress to PanelFrame,
- * which fades the scrim side and slides the panel itself in from the right.
+ * One route's layer. A page wipes in from the right with a hard edge and wipes back out to the
+ * right; what is under it never moves. Panels get the same progress and move themselves.
  */
 @Composable
-private fun RouteLayer(
-    panel: Boolean,
-    entering: Boolean,
-    back: Boolean,
-    cut: Boolean,
-    onCovered: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    val p = remember { Animatable(if (cut) 1f else 0f) }
-    val dir = remember { floatArrayOf(0f) }
-    LaunchedEffect(entering) {
-        if (entering) {
-            // Pages fade through: the screen going away (or Home) fades out first, then this one comes in.
-            if (p.value < 1f) p.animateTo(1f, if (panel) Motion.enter(Motion.LONG) else Motion.enter(Motion.MEDIUM, delay = FADE_OUT_MS))
+private fun RouteLayer(panel: Boolean, shown: Boolean, wipeIn: Boolean, onCovered: () -> Unit, content: @Composable () -> Unit) {
+    val p = remember { Animatable(if (wipeIn) 0f else 1f) }
+    LaunchedEffect(shown) {
+        if (shown) {
+            p.animateTo(1f, Motion.wipe())
             onCovered()
         } else {
-            p.animateTo(0f, Motion.exit(if (panel) Motion.SHORT else FADE_OUT_MS))
+            p.animateTo(0f, tween(LEAVE_MS, easing = Motion.Settle))
         }
     }
-    // Going forward a page comes in from the right and the old one leaves to the left; Back reverses.
-    dir[0] = if (entering) (if (back) -1f else 1f) else (if (back) 1f else -1f)
-    val progress = remember { { p.value } }
     if (panel) {
-        CompositionLocalProvider(LocalScreenProgress provides progress) {
-            Box(Modifier.fillMaxSize()) { content() }
-        }
+        val progress = remember { { p.value } }
+        CompositionLocalProvider(LocalScreenProgress provides progress) { Box(Modifier.fillMaxSize()) { content() } }
     } else {
-        Box(Modifier.fillMaxSize().drawSlide(progress, dx = Motion.PAGE_SLIDE * dir[0])) { content() }
+        Box(
+            Modifier.fillMaxSize().drawWithContent {
+                val edge = size.width * (1f - p.value)
+                if (edge == 0f) drawContent()
+                else clipRect(left = edge) { translate(edge * PAGE_SLIP, 0f) { this@drawWithContent.drawContent() } }
+            }.graphicsLayer(),
+        ) { content() }
     }
 }
 
 @Composable
 private fun Scope(content: @Composable () -> Unit) = content()
 
-/** Fade-through: how long the outgoing screen takes to fade out before the next one fades in. */
-private const val FADE_OUT_MS = 90
+private const val LEAVE_MS = 380
+private const val PAGE_SLIP = 0.3f
 
 private fun isPanel(r: Route) = r == Route.Quick || r == Route.Inputs || r == Route.Ask
+/** Home can be seen behind it. */
+private fun overHome(r: Route) = r == Route.Home || isPanel(r)

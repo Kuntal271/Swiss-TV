@@ -8,6 +8,7 @@ import com.swissdark.launcher.domain.Kind
 import com.swissdark.launcher.domain.LaunchResult
 import com.swissdark.launcher.domain.LauncherSettings
 import com.swissdark.launcher.domain.MediaType
+import com.swissdark.launcher.domain.Person
 import com.swissdark.launcher.domain.Providers
 import com.swissdark.launcher.domain.RefreshReason
 import com.swissdark.launcher.domain.SearchEngine
@@ -42,16 +43,16 @@ private const val DAY = 86_400_000L
 /** Titles from search/trending kept for the local index (Room and memory). */
 internal const val SEEN_CAP = 1_500
 
-/** inMyPlan = provider is in the user's services list in Settings. */
+/** Marks it in the plan when its service is ticked in Settings, and points it at the installed package. */
 fun Availability.withPlan(s: LauncherSettings): Availability {
     val key = Providers.byTmdb(providerId)?.key ?: Providers.all.firstOrNull { it.name == providerName }?.key
-    // Cached details may name an old package (JioCinema): always hand out the installed one.
+    // Cached details may name a package the service no longer uses.
     val pkg = packageName?.let { Providers.resolve(it) }
         ?: Providers.byTmdb(providerId)?.let { with(Providers) { it.installedPackage } }
     return copy(inMyPlan = key != null && key in s.myServices, packageName = pkg)
 }
 
-/** On your services = something you can press Play on today without paying more. */
+/** The first one that plays without paying more. */
 fun List<Availability>.onMyServices(): Availability? =
     firstOrNull { it.inMyPlan && it.kind == Kind.STREAM } ?: firstOrNull { it.kind == Kind.FREE || it.kind == Kind.ADS }
 
@@ -68,13 +69,13 @@ private fun SearchHit.toDto(): HitDto? = when (this) {
     else -> null
 }
 
-private fun HitDto.toHit(): SearchHit = if (person) SearchHit.PersonHit(com.swissdark.launcher.domain.Person(id, name, role, dept, known))
-else SearchHit.Title(TitleRef(id, MediaType.valueOf(t), name), poster?.replace("@", "%40"), backdrop, meta, null, kids, pop) // rows cached before OmdbParse.poster encoded '@' 
+private fun HitDto.toHit(): SearchHit = if (person) SearchHit.PersonHit(Person(id, name, role, dept, known))
+else SearchHit.Title(TitleRef(id, MediaType.valueOf(t), name), poster?.let(OmdbParse::encode), backdrop, meta, null, kids, pop)
 
 class SearchEngineImpl(
     private val scope: CoroutineScope,
     private val dao: LauncherDao,
-    private val tmdb: TmdbClient,
+    private val tmdb: TitleSources,
     private val apps: AppsRepositoryImpl,
     private val settings: SettingsStore,
 ) : SearchEngine {
@@ -84,20 +85,13 @@ class SearchEngineImpl(
     private val providerCache = LruCache<String, List<Availability>>(400)
     private val providerGate = Semaphore(6)
 
-    /** One rebuild at a time, in order; a burst of requests collapses into one rebuild. */
     private val indexWorker = Dispatchers.Default.limitedParallelism(1)
     private val rebuildQueued = AtomicBoolean(false)
 
-    /**
-     * Seen titles, decoded once from Room and then kept up to date in memory (oldest first,
-     * capped at [SEEN_CAP]), so a rebuild after each online search does not re-read and
-     * re-decode 1,500 JSON rows. Touched only on [indexWorker].
-     */
+    /** Oldest first, at most [SEEN_CAP]; read from Room once. Touched only on [indexWorker]. */
     private var seenTitles: LinkedHashMap<String, SearchHit.Title>? = null
 
     init {
-        // Installed/removed apps and hidden apps change what the index holds. The package
-        // receiver rebuilds the index before the app list is rescanned, so follow the list itself.
         scope.launch {
             combine(apps.apps, settings.settings.map { it.hidden }.distinctUntilChanged()) { a, h -> a to h }
                 .distinctUntilChanged()
@@ -105,14 +99,13 @@ class SearchEngineImpl(
         }
     }
 
-    /** Rebuilt off the main thread whenever apps, history or seen titles change. */
+    /** A burst of calls makes one rebuild. */
     fun rebuildIndex() {
         if (!rebuildQueued.compareAndSet(false, true)) return
         scope.launch(indexWorker) {
             rebuildQueued.set(false) // changes after this point queue another rebuild
             val recent = dao.searchesNow().map { SearchHit.Recent(it.query, it.kind) }
-            val titles = seen().values.reversed() // most recent first, as before
-            index = LocalIndex.build(apps.visible(), recent, titles)
+            index = LocalIndex.build(apps.visible(), recent, titles = seen().values.reversed())
         }
     }
 
@@ -128,26 +121,25 @@ class SearchEngineImpl(
 
     override val titleSource: String get() = tmdb.label
 
-    /**
-     * Wave 2: 150 ms after the last keystroke, Room's copy from the last 24 h, else the title
-     * sources (TMDB, or OMDb + TVmaze). Cached per source, so a working TMDB key replaces fallback lists.
-     * JSON work runs on Default (flowOn), not in the collector's main-thread context.
-     */
+    /** Collect with collectLatest: the delay makes it wait for a pause in typing. */
     override fun remote(query: String): Flow<List<SearchHit>> = flow {
         val q = LocalIndex.normalize(query)
-        if (q.length < 2 || !tmdb.hasKey) return@flow
+        if (q.length < 2) return@flow
         delay(150)
-        val ck = q + tmdb.cacheTag()
-        val cached = dao.query(ck, System.currentTimeMillis() - DAY)
-        if (cached != null) {
-            emit(json.decodeFromString(listSer, cached.json).map { it.toHit() })
-            return@flow
-        }
+        val key = q + tmdb.cacheTag()
+        cached(key)?.let { emit(it); return@flow }
         val hits = tmdb.searchMulti(query)
         emit(hits)
-        dao.putQuery(QueryRow(ck, json.encodeToString(listSer, hits.mapNotNull { it.toDto() }), System.currentTimeMillis()))
+        cache(key, hits)
         remember(hits.filterIsInstance<SearchHit.Title>())
     }.flowOn(Dispatchers.Default)
+
+    /** The list kept under [key] in the last 24 hours. */
+    private suspend fun cached(key: String): List<SearchHit>? =
+        dao.query(key, System.currentTimeMillis() - DAY)?.let { row -> json.decodeFromString(listSer, row.json).map { it.toHit() } }
+
+    private suspend fun cache(key: String, hits: List<SearchHit>) =
+        dao.putQuery(QueryRow(key, json.encodeToString(listSer, hits.mapNotNull { it.toDto() }), System.currentTimeMillis()))
 
     private suspend fun remember(titles: List<SearchHit.Title>) {
         if (titles.isEmpty()) return
@@ -158,12 +150,14 @@ class SearchEngineImpl(
             val before = m.size
             var changed = false
             for (t in titles) {
-                val old = m.remove(t.key)
-                m[t.key] = t // re-insert: most recent last
+                val old = m.remove(t.key) // so that it goes in last again
+                m[t.key] = t
                 if (old == null || old.ref.name != t.ref.name) changed = true
             }
-            while (m.size > SEEN_CAP) { m.remove(m.keys.first()); changed = true }
-            // Same titles seen again (trending, a re-typed query): the index text is unchanged.
+            while (m.size > SEEN_CAP) {
+                m.remove(m.keys.first())
+                changed = true
+            }
             if (changed || m.size != before) rebuildIndex()
         }
     }
@@ -189,40 +183,25 @@ class SearchEngineImpl(
 
     override suspend fun trending(daily: Boolean): List<SearchHit.Title> = withContext(Dispatchers.Default) {
         val key = (if (daily) "~trending/day" else "~trending/week") + tmdb.cacheTag()
-        val cached = dao.query(key, System.currentTimeMillis() - DAY)
-        if (cached != null) return@withContext json.decodeFromString(listSer, cached.json).mapNotNull { it.toHit() as? SearchHit.Title }
-        if (!tmdb.hasKey) return@withContext emptyList()
-        val list = tmdb.trending(daily)
-        dao.putQuery(QueryRow(key, json.encodeToString(listSer, list.mapNotNull { it.toDto() }), System.currentTimeMillis()))
-        remember(list)
-        list
-    }
-
-    /** Opens from cache when the network is slow: any copy, however old. */
-    suspend fun trendingCachedAnyAge(daily: Boolean): List<SearchHit.Title> = withContext(Dispatchers.Default) {
-        val key = (if (daily) "~trending/day" else "~trending/week") + tmdb.cacheTag()
-        dao.query(key, 0)?.let { json.decodeFromString(listSer, it.json).mapNotNull { h -> h.toHit() as? SearchHit.Title } }.orEmpty()
+        cached(key)?.filterIsInstance<SearchHit.Title>() ?: tmdb.trending(daily).also {
+            cache(key, it)
+            remember(it)
+        }
     }
 
     override suspend fun byGenre(genre: String): List<SearchHit> = cachedList("~genre/$genre" + tmdb.cacheTag()) { tmdb.discover(genre) }
 
     override suspend fun byPerson(personId: Int): List<SearchHit> = cachedList("~person/$personId") { tmdb.personCredits(personId) }
 
-    /** Room's copy from the last 24 h, else [fetch]; JSON work off the caller's (main) thread. */
     private suspend fun cachedList(key: String, fetch: suspend () -> List<SearchHit>): List<SearchHit> = withContext(Dispatchers.Default) {
-        dao.query(key, System.currentTimeMillis() - DAY)?.let { return@withContext json.decodeFromString(listSer, it.json).map { h -> h.toHit() } }
-        val list = fetch()
-        dao.putQuery(QueryRow(key, json.encodeToString(listSer, list.mapNotNull { it.toDto() }), System.currentTimeMillis()))
-        list
+        cached(key) ?: fetch().also { cache(key, it) }
     }
 
-    /** Fetched in one batch after the list is drawn, so posters never wait for availability. */
     override suspend fun availability(hits: List<SearchHit.Title>): List<SearchHit.Title> = coroutineScope {
         val s = settings.settings.value
         hits.map { h ->
             async {
-                val cached = providerCache.get(h.key)
-                val list = cached ?: try {
+                val list = providerCache.get(h.key) ?: try {
                     providerGate.withPermit { tmdb.providers(h.ref) }.also { providerCache.put(h.key, it) }
                 } catch (_: Exception) {
                     null
@@ -236,19 +215,20 @@ class SearchEngineImpl(
 class TitleRepositoryImpl(
     private val scope: CoroutineScope,
     private val dao: LauncherDao,
-    private val tmdb: TmdbClient,
+    private val tmdb: TitleSources,
     private val settings: SettingsStore,
     private val onHistoryChanged: () -> Unit,
 ) : TitleRepository {
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** Decoding/encoding a details blob takes milliseconds on the TV: never on the main thread. */
+    private fun key(ref: TitleRef) = ref.type.name + ":" + ref.tmdbId
+
+    /** Where to watch changes often, so a copy older than a day is only for when the network fails. */
     override suspend fun details(ref: TitleRef): TitleDetails? = withContext(Dispatchers.Default) {
-        val key = ref.type.name + ":" + ref.tmdbId
+        val key = key(ref)
         val row = dao.title(key)
         val now = System.currentTimeMillis()
         val cached = row?.let { runCatching { json.decodeFromString(TitleDetails.serializer(), it.json) }.getOrNull() }
-        // Where-to-watch changes often: refetch when older than 24 h; keep the cache if offline.
         val fresh = if (cached == null || now - row.fetchedAt > DAY) {
             try {
                 tmdb.details(ref).also { dao.putTitle(TitleRow(key, it.ref.name, json.encodeToString(TitleDetails.serializer(), it), now)) }
@@ -261,24 +241,18 @@ class TitleRepositoryImpl(
     }
 
     override fun saveForLater(details: TitleDetails) {
-        val svc = details.availability.onMyServices()?.packageName ?: details.availability.firstOrNull()?.packageName ?: "com.google.android.youtube.tv"
-        scope.launch {
-            dao.putHistory(
-                HistoryRow(
-                    details.ref.type.name + ":" + details.ref.tmdbId, details.ref.tmdbId, details.ref.type.name, details.ref.name,
-                    svc, "$svc/", details.backdropUrl, System.currentTimeMillis(), true,
-                ),
-            )
-            onHistoryChanged()
-        }
+        val pkg = details.availability.onMyServices()?.packageName ?: details.availability.firstOrNull()?.packageName ?: WatchedStore.YOUTUBE
+        putHistory(details.ref, AppId("$pkg/"), details.backdropUrl, savedForLater = true)
     }
 
-    override fun recordOpened(ref: TitleRef, service: AppId, artUrl: String?) {
+    override fun recordOpened(ref: TitleRef, service: AppId, artUrl: String?) = putHistory(ref, service, artUrl, savedForLater = false)
+
+    private fun putHistory(ref: TitleRef, service: AppId, artUrl: String?, savedForLater: Boolean) {
         scope.launch {
             dao.putHistory(
                 HistoryRow(
-                    ref.type.name + ":" + ref.tmdbId, ref.tmdbId, ref.type.name, ref.name,
-                    service.packageName, service.component, artUrl, System.currentTimeMillis(), false,
+                    key(ref), ref.tmdbId, ref.type.name, ref.name,
+                    service.packageName, service.component, artUrl, System.currentTimeMillis(), savedForLater,
                 ),
             )
             onHistoryChanged()
@@ -289,16 +263,12 @@ class TitleRepositoryImpl(
         val now = System.currentTimeMillis()
         dao.expireTitles(now - 30 * DAY)
         dao.expireQueries(now - 30 * DAY)
-        // One row per typed prefix: worthless after the 24 h window (trending/browse keep 30 days).
         dao.expireTypedQueries(now - 2 * DAY)
         dao.trimSeen(SEEN_CAP)
     }
 }
 
-/**
- * Launches go out in under 1 ms: the habit is recorded and the Intent posted. A title opens by
- * deep link if known, else through the app's search if it accepts one, else the app's home.
- */
+/** A title opens by deep link when there is one, else through the app's search, else the app opens on its home. */
 class AppLauncherImpl(
     private val scope: CoroutineScope,
     private val launch: LaunchAdapter,
@@ -308,26 +278,23 @@ class AppLauncherImpl(
     private val onLaunched: (RefreshReason) -> Unit,
 ) : AppLauncher {
     override fun launch(app: AppId): LaunchResult {
-        // An alias (the old JioCinema stub) opens the app it moved to.
+        // The old JioCinema app only points to the app it moved to: open that one.
         val to = Providers.resolve(app.packageName)
         val ok = (to != app.packageName && launch.launchPackage(to)) ||
             launch.launchComponent(app.component) || launch.launchPackage(app.packageName)
-        if (ok) {
-            scope.launch(Dispatchers.Default) {
-                habits.record(Providers.resolve(app.packageName), System.currentTimeMillis())
-                habits.save()
-            }
+        if (!ok) return LaunchResult.Failed("Couldn’t open ${name(app.packageName)}. Check that it is still installed.")
+        scope.launch(Dispatchers.Default) {
+            habits.record(to, System.currentTimeMillis())
+            habits.save()
         }
-        return if (ok) LaunchResult.Ok else LaunchResult.Failed("Couldn’t open ${app.packageName}")
+        return LaunchResult.Ok
     }
 
-    /**
-     * True when [pkg] can be handed a title (a search it really runs). Netflix, Prime Video and
-     * JioHotstar resolve search intents on this TV but just open their home: tell the user first.
-     */
-    fun opensTitles(pkg: String): Boolean = pkg !in HOME_ONLY && acceptsSearch(pkg)
+    private fun name(pkg: String): String =
+        apps.apps.value.firstOrNull { it.id.packageName == pkg }?.label ?: Providers.byPackage(pkg)?.name ?: "the app"
 
-    private fun acceptsSearch(pkg: String): Boolean {
+    /** True when [pkg] really runs the search it is handed, rather than just opening on its home. */
+    fun opensTitles(pkg: String): Boolean {
         if (pkg in HOME_ONLY) return false
         settings.settings.value.searchIntentApps[pkg]?.let { return it }
         val ok = launch.acceptsSearch(pkg)
@@ -335,33 +302,30 @@ class AppLauncherImpl(
         return ok
     }
 
-    /** Up next items from media sessions ("swiss-watched:…"): live session or deep link first. */
+    /** Opens the [WatchedStore.PREFIX] links that continue-watching cards carry. */
     var watchedOpener: ((String) -> Boolean)? = null
 
     override fun openTitle(title: TitleRef, service: AppId?, intentUri: String?): LaunchResult {
         if (intentUri != null && intentUri.startsWith(WatchedStore.PREFIX)) {
             if (watchedOpener?.invoke(intentUri) == true) return LaunchResult.Ok
         } else if (intentUri != null && launch.openUri(intentUri, service?.packageName)) return LaunchResult.Ok
-        val pkg = service?.packageName ?: return LaunchResult.Failed("No service")
-        if (acceptsSearch(pkg) && launch.search(pkg, title.name)) return LaunchResult.Ok
+        val pkg = service?.packageName ?: return LaunchResult.Failed("There is no app to open this with.")
+        if (opensTitles(pkg) && launch.search(pkg, title.name)) return LaunchResult.Ok
         val app = apps.apps.value.firstOrNull { it.id.packageName == pkg }
         val ok = (app != null && launch.launchComponent(app.id.component)) || launch.launchPackage(pkg)
-        return if (ok) LaunchResult.OpenedAppHome else LaunchResult.Failed("$pkg is not installed")
+        return if (ok) LaunchResult.OpenedAppHome else LaunchResult.Failed("Couldn’t open ${name(pkg)}. Check that it is still installed.")
     }
 
-    companion object {
-        /** Apps seen on the TV to ignore search intents (they open on their home screen). */
+    override fun openTrailer(youtubeKey: String): LaunchResult =
+        if (launch.youtube(youtubeKey)) LaunchResult.Ok else LaunchResult.Failed("Couldn’t open YouTube. Check that it is installed.")
+
+    override fun openSystemSettings(): LaunchResult =
+        if (launch.systemSettings()) LaunchResult.Ok else LaunchResult.Failed("Couldn’t open the TV’s settings. Use the settings button on the remote.")
+
+    private companion object {
+        /** On this TV these accept search intents but open on their home screen. */
         val HOME_ONLY = setOf(
             "com.netflix.ninja", "com.amazon.amazonvideo.livingroom", "in.startv.hotstar", "com.jio.media.stb.ondemand",
         )
     }
-
-    override fun openTrailer(youtubeKey: String): LaunchResult =
-        if (launch.youtube(youtubeKey)) LaunchResult.Ok else LaunchResult.Failed("YouTube not available")
-
-    override fun openSystemSettings(): LaunchResult =
-        if (launch.systemSettings()) LaunchResult.Ok else LaunchResult.Failed("No settings")
-
-    override fun openUrl(uri: String, pkg: String?): LaunchResult =
-        if (launch.openUri(uri, pkg)) LaunchResult.Ok else LaunchResult.Failed(uri)
 }

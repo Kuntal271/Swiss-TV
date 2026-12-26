@@ -1,6 +1,6 @@
-# Swiss Home — dark Swiss-grid launcher for the TCL Google TV
+# Swiss Home, a launcher for the TCL Google TV
 
-Built from the *Swiss Dark TV Launcher — HLD & LLD* doc and the *Minimal TV Launcher* design canvas.
+How it looks, moves and talks: [docs/DESIGN.md](docs/DESIGN.md).
 One APK replaces only the Home screen; Google TV, Play Store, Chromecast, DRM and OTA stay untouched.
 
 ## Target (read over ADB)
@@ -9,7 +9,7 @@ panel 3840 × 2160 @ 60/120 Hz, HDR · UI canvas 1920 × 1080 @ density 320 → 
 
 ## Build and install
 ```
-./gradlew :app:assembleRelease          # 2.9 MB APK (budget < 10 MB)
+./gradlew :app:assembleRelease          # 3.4 MB APK (budget < 10 MB)
 TV=192.168.31.55 TMDB_KEY=<v3 key or v4 token> ./setup/setup.sh
 ```
 `setup.sh` is idempotent: installs, grants usage access / mic / Wi-Fi name, pushes the 1080p wallpapers,
@@ -17,15 +17,15 @@ sets the screensaver, disables only the chosen `BLOAT`, compiles speed-profile, 
 (falls back to an accessibility service if the firmware refuses). `UNDO=1` gives Home back to Google TV.
 
 ## Modules (as the LLD)
-`:app` · `:core:design` (tokens, Archivo, 12-col grid, Tabler glyphs) · `:core:focus` (array focus engine)
+`:app` · `:core:design` (colours, Anek Latin, motion, Tabler glyphs) · `:core:focus` (array focus engine)
 · `:core:perf` (trace sections, JankStats, latency overlay) · `:domain` · `:data` · `:platform:tv`
 · `:feature:{home,apps,search,title,panels,settings,screensaver}` · `:benchmark` (macrobenchmarks).
 
 ## Remote
 Up/Down/Left/Right move focus · OK opens · Hold OK: remove a card / pin, hide, move an app ·
 Home footer links: Search, Ask, All apps, Inputs, Settings, then icon-only Restart and Power off ·
-Input key → Inputs · Settings key → Quick settings. In All apps, Up on the top row opens the
-letter bar: pick a letter, OK jumps to it.
+Input key → Inputs · Settings key → Quick settings. In All apps, Up on the top row goes to the
+letters: the wall follows the letter you are on, OK or Down stays there, Back returns.
 
 ## What the launcher does
 - **Home** — clock, date, live weather (open-meteo), wallpaper + focus backdrops, Continue

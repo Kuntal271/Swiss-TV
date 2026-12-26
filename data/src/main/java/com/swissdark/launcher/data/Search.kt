@@ -7,9 +7,10 @@ import com.swissdark.launcher.domain.SearchHit
 import java.text.Normalizer
 
 /**
- * Sorted array of normalised labels: app names, recent searches and cached TMDB titles.
- * Binary prefix lookup plus word-start match ("kids" finds "YouTube Kids"). Immutable;
- * rebuilt off the main thread and swapped in whole.
+ * What search finds without the network: app names, recent searches and titles seen before, by
+ * the start of any of their words ("kids" finds "YouTube Kids"). Immutable.
+ *
+ * [keys] is sorted; [target] says which of [hits] each key belongs to.
  */
 class LocalIndex private constructor(
     private val keys: Array<String>,
@@ -27,9 +28,7 @@ class LocalIndex private constructor(
             val mid = (lo + hi) ushr 1
             if (keys[mid] < q) lo = mid + 1 else hi = mid
         }
-        // Scan the whole prefix range: apps sort anywhere in it (e.g. "tv" after 600 "ti…"
-        // titles), so stopping at the first `limit` keys could hide an exact app match.
-        // Each list is capped; the scan stops once both are full.
+        // Apps can come late in the matching range, so stopping at `limit` hits could miss one.
         val seen = BooleanArray(hits.size)
         val apps = ArrayList<SearchHit>()
         val others = ArrayList<SearchHit>()
@@ -81,7 +80,6 @@ class LocalIndex private constructor(
                 val n = normalize(label)
                 if (n.isEmpty()) continue
                 pairs.add(n to i)
-                // Word starts: every suffix that begins after a space.
                 var k = n.indexOf(' ')
                 while (k >= 0) {
                     pairs.add(n.substring(k + 1) to i)

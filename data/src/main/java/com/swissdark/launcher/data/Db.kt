@@ -13,7 +13,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import kotlinx.coroutines.flow.Flow
 
-/** TMDB title cache, 30-day expiry. JSON blobs keep the schema small. */
+/** Title details, kept for 30 days. */
 @Entity(tableName = "titles")
 data class TitleRow(
     @PrimaryKey val key: String,            // "MOVIE:123"
@@ -22,15 +22,15 @@ data class TitleRow(
     val fetchedAt: Long,
 )
 
-/** Cached remote search results per query, 24 h. */
+/** Online lists, used for 24 hours. */
 @Entity(tableName = "queries")
 data class QueryRow(
-    @PrimaryKey val query: String,
+    @PrimaryKey val query: String,          // what was typed, or "~trending/…", "~genre/…", "~person/…"
     val json: String,
     val fetchedAt: Long,
 )
 
-/** Small cache of titles seen in search/trending (name + poster) for the local index. */
+/** Titles seen in search and trending, for the local index. */
 @Entity(tableName = "seen")
 data class SeenRow(
     @PrimaryKey val key: String,
@@ -39,7 +39,7 @@ data class SeenRow(
     val seenAt: Long,
 )
 
-/** Titles opened from the launcher: the fallback "Continue" row and "Save for later". */
+/** Titles opened from the launcher or saved for later. */
 @Entity(tableName = "history")
 data class HistoryRow(
     @PrimaryKey val key: String,            // "MOVIE:123"
@@ -53,7 +53,7 @@ data class HistoryRow(
     val savedForLater: Boolean,
 )
 
-/** Last 50 searches; FTS4 so "rec" finds "Recent search" by word start. */
+/** The last 50 searches. */
 @Fts4
 @Entity(tableName = "searches")
 data class SearchRow(
@@ -71,12 +71,10 @@ interface LauncherDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putQuery(r: QueryRow)
     @Query("SELECT * FROM queries WHERE `query` = :q AND fetchedAt > :after") suspend fun query(q: String, after: Long): QueryRow?
     @Query("DELETE FROM queries WHERE fetchedAt < :before") suspend fun expireQueries(before: Long)
-    /** Typed search queries (not "~trending/…", "~genre/…" or "~person/…" keys). */
     @Query("DELETE FROM queries WHERE fetchedAt < :before AND substr(`query`, 1, 1) != '~'") suspend fun expireTypedQueries(before: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putSeen(r: List<SeenRow>)
     @Query("SELECT * FROM seen ORDER BY seenAt DESC LIMIT 1500") suspend fun seen(): List<SeenRow>
-    /** The table otherwise grows with every search; only the newest rows are ever read. */
     @Query("DELETE FROM seen WHERE `key` NOT IN (SELECT `key` FROM seen ORDER BY seenAt DESC LIMIT :keep)") suspend fun trimSeen(keep: Int)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putHistory(r: HistoryRow)

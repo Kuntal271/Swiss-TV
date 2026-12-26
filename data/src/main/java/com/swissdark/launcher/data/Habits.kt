@@ -6,13 +6,15 @@ import com.swissdark.launcher.core.perf.traced
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
+import kotlin.math.pow
 
 /**
- * Launch score per app per hour of the week (168 buckets). Each launch adds 1 to its bucket;
- * once a day every bucket is multiplied by 0.97, so old habits fade in about a month.
+ * Launches per app per hour of the week H. Every bucket is multiplied by 0.97 once a day, so
+ * old habits fade in about a month.
  *
  * score(a, t) = 0.6 H(h) + 0.25 · ½(H(h−1) + H(h+1)) + 0.15 R
  * R = 1 if used in the last 2 hours, falling linearly to 0 over a day.
@@ -26,7 +28,7 @@ class HabitStore(context: Context) {
     private var lastDecayDay = 0L
     private var dirty = false
 
-    /** Launches this launcher started itself (recorded directly), to skip their UsageStats echo. */
+    /** The last launches made from this launcher, whose UsageStats events [ingest] must skip. */
     private val directPkg = arrayOfNulls<String>(DIRECT_RING)
     private val directAt = LongArray(DIRECT_RING)
     private var directNext = 0
@@ -34,15 +36,16 @@ class HabitStore(context: Context) {
     private var seededFlag = false
     val seeded: Boolean get() = synchronized(this) { ensureLoaded(); seededFlag }
 
-    // The file is read on first use (a background thread), not in the constructor, which runs
-    // on the main thread while Home composes its first frame.
+    /** The file is read on first use, because the constructor runs on the main thread. */
     private var loaded = false
 
     private fun ensureLoaded() {
-        if (!loaded) { loaded = true; load() }
+        if (loaded) return
+        loaded = true
+        load()
     }
 
-    /** A launch made from this launcher: counted now, and remembered so [ingest] skips its echo. */
+    /** A launch made from this launcher. */
     @Synchronized
     fun record(pkg: String, timeMillis: Long) {
         ensureLoaded()
@@ -53,9 +56,8 @@ class HabitStore(context: Context) {
     }
 
     /**
-     * A foreground event from UsageStats. Launches started from this launcher were already
-     * counted by [record]; their ACTIVITY_RESUMED event follows within a few seconds and is
-     * skipped here, so those apps do not count twice.
+     * A foreground event from UsageStats. One that follows a [record]ed launch within a few
+     * seconds is the same launch and is skipped.
      */
     @Synchronized
     fun ingest(pkg: String, timeMillis: Long) {
@@ -74,27 +76,22 @@ class HabitStore(context: Context) {
         dirty = true
     }
 
-    @Synchronized
-    fun lastUsed(pkg: String): Long { ensureLoaded(); return lastUsed[pkg] ?: 0L }
-
     /** Applies the daily 0.97 decay for every day since the last one. */
     @Synchronized
     fun decay(nowMillis: Long) {
         ensureLoaded()
         val day = nowMillis / DAY_MS
         if (lastDecayDay == 0L) {
-            lastDecayDay = day; return
+            lastDecayDay = day
+            return
         }
         val days = (day - lastDecayDay).toInt()
         if (days <= 0) return
-        val f = Math.pow(0.97, days.toDouble()).toFloat()
+        val f = DAILY_DECAY.pow(days).toFloat()
         for (b in buckets) for (h in 0 until HOURS) b[h] *= f
         lastDecayDay = day
         dirty = true
     }
-
-    @Synchronized
-    fun score(pkg: String, nowMillis: Long): Float { ensureLoaded(); return score(pkg, nowMillis, hourOfWeek(nowMillis)) }
 
     private fun score(pkg: String, nowMillis: Long, h: Int): Float {
         val i = index[pkg] ?: return recency(pkg, nowMillis) * 0.15f
@@ -104,12 +101,11 @@ class HabitStore(context: Context) {
         return 0.6f * b[h] + 0.25f * 0.5f * (prev + next) + 0.15f * recency(pkg, nowMillis)
     }
 
-    /** Ranks packages for "now": pinned first (in pinned order), then by score. */
+    /** Pinned packages first, in pinned order, then the rest by score. */
     fun rank(pkgs: List<String>, pinned: List<String>, nowMillis: Long): List<String> = traced(Sections.HABIT_RANK) {
         val pinnedSet = pinned.toHashSet()
         val present = pkgs.toHashSet()
         val head = pinned.filter { it in present }
-        // Score each package once (not once per comparison), under one lock, for one hour slot.
         val h = hourOfWeek(nowMillis)
         val scores = synchronized(this) { ensureLoaded(); pkgs.associateWith { score(it, nowMillis, h) } }
         val rest = pkgs.filter { it !in pinnedSet }.sortedByDescending { scores[it] }
@@ -134,7 +130,7 @@ class HabitStore(context: Context) {
         for ((pkg, t) in launches) {
             val ageDays = ((now - t) / DAY_MS).toInt()
             val i = slot(pkg)
-            buckets[i][hourOfWeek(t)] += Math.pow(0.97, ageDays.toDouble()).toFloat()
+            buckets[i][hourOfWeek(t)] += DAILY_DECAY.pow(ageDays).toFloat()
             if (t > (lastUsed[pkg] ?: 0L)) lastUsed[pkg] = t
         }
         lastDecayDay = now / DAY_MS
@@ -148,7 +144,7 @@ class HabitStore(context: Context) {
         names.size - 1
     }
 
-    /** Writes the file only when something changed since the last save. Never throws. */
+    /** Never throws. */
     @Synchronized
     fun save() {
         ensureLoaded()
@@ -167,8 +163,8 @@ class HabitStore(context: Context) {
                 }
             }
             if (tmp.renameTo(file)) dirty = false
-        } catch (_: java.io.IOException) {
-            // Disk full or similar: keep the in-memory copy and try again on the next save.
+        } catch (_: IOException) {
+            // Still dirty: the next save tries again.
         }
     }
 
@@ -183,20 +179,27 @@ class HabitStore(context: Context) {
                 val b = ArrayList<FloatArray>(n)
                 repeat(n) { i ->
                     val name = inp.readUTF()
-                    names.add(name); index[name] = i
-                    val lu = inp.readLong(); if (lu > 0) lastUsed[name] = lu
+                    names.add(name)
+                    index[name] = i
+                    val used = inp.readLong()
+                    if (used > 0) lastUsed[name] = used
                     b.add(FloatArray(HOURS) { inp.readFloat() })
                 }
                 buckets = b.toTypedArray()
             }
         } catch (_: Exception) {
-            names.clear(); index.clear(); lastUsed.clear(); seededFlag = false; buckets = Array(0) { FloatArray(HOURS) }
+            names.clear()
+            index.clear()
+            lastUsed.clear()
+            seededFlag = false
+            buckets = Array(0) { FloatArray(HOURS) }
         }
     }
 
     companion object {
         const val HOURS = 168
         private const val VERSION = 1
+        private const val DAILY_DECAY = 0.97
         private const val HOUR_MS = 3_600_000L
         private const val DAY_MS = 86_400_000L
         private const val DIRECT_RING = 16

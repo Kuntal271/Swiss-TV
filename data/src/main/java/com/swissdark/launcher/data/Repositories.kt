@@ -9,32 +9,36 @@ import com.swissdark.launcher.domain.AppsRepository
 import com.swissdark.launcher.domain.ContinueItem
 import com.swissdark.launcher.domain.ContinueSource
 import com.swissdark.launcher.domain.ForegroundWatch
-import com.swissdark.launcher.domain.HeroInfo
 import com.swissdark.launcher.domain.HomeRepository
 import com.swissdark.launcher.domain.HomeSnapshot
+import com.swissdark.launcher.domain.LauncherSettings
 import com.swissdark.launcher.domain.MediaType
 import com.swissdark.launcher.domain.Providers
 import com.swissdark.launcher.domain.RefreshReason
 import com.swissdark.launcher.domain.TimeSlot
 import com.swissdark.launcher.domain.TitleRef
-import com.swissdark.launcher.domain.hero
+import com.swissdark.launcher.domain.durationText
 import com.swissdark.launcher.platform.tv.InstalledApp
 import com.swissdark.launcher.platform.tv.PackagesAdapter
 import com.swissdark.launcher.platform.tv.UsageAdapter
 import com.swissdark.launcher.platform.tv.WatchNextAdapter
 import com.swissdark.launcher.platform.tv.WatchNextRow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
 import java.time.LocalTime
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Tabler glyph per package. Unknown apps get the generic app glyph. */
+/** Tabler glyph per package. */
 object AppGlyphs {
     private val map = mapOf(
         "com.netflix.ninja" to "netflix",
@@ -79,12 +83,11 @@ class AppsRepositoryImpl(
     private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
     override val apps: StateFlow<List<AppEntry>> = _apps
 
-    /** Last PackageManager scan; pins, order and hiding are re-applied to it without IPC. */
     private var scanned: List<InstalledApp>? = null
 
     /**
-     * Rebuilds the list. [rescan] queries PackageManager (binder IPC, tens of ms on this TV):
-     * only at cold start and when packages change. Settings changes just re-sort the last scan.
+     * Rebuilds the list. [rescan] asks PackageManager again, which takes tens of ms on this TV;
+     * without it, pins, order and hiding are applied to the last scan.
      */
     @Synchronized
     fun reload(rescan: Boolean = true) {
@@ -95,7 +98,7 @@ class AppsRepositoryImpl(
         val s = settings.settings.value
         val pinned = s.pinned.toHashSet()
         val list = raw.map {
-            // The old JioCinema app is only a "go to JioHotstar" stub once JioHotstar is installed.
+            // Once JioHotstar is installed, the old JioCinema app only points to it.
             val moved = Providers.resolve(it.packageName) != it.packageName
             AppEntry(AppId(it.component), if (moved) "JioCinema (moved)" else it.label, AppGlyphs.of(it.packageName), it.packageName in pinned)
         }
@@ -134,16 +137,14 @@ class AppsRepositoryImpl(
         val i = current.indexOf(id.packageName)
         val j = (i + delta).coerceIn(0, current.size - 1)
         if (i < 0 || i == j) return
-        current.removeAt(i); current.add(j, id.packageName)
+        current.removeAt(i)
+        current.add(j, id.packageName)
         settings.update { it.copy(customOrder = current) }
-        reload(rescan = false) // called on the main thread: no PackageManager IPC here
+        reload(rescan = false)
     }
 }
 
-/**
- * Builds HomeSnapshot on one background thread from every source. Publishes only when the
- * result differs; writes the L2 file 2 s later. The UI never waits on any of this.
- */
+/** Builds Home's snapshot from every source, on one background thread. Starts with the one from disk. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeRepositoryImpl(
     context: Context,
@@ -167,16 +168,17 @@ class HomeRepositoryImpl(
     @Volatile var watchNextStatus: String = "not checked"
         private set
 
-    /** Package broadcasts come in bursts (an update is REMOVED + ADDED + REPLACED + CHANGED…). */
+    /** An app update is a burst of package broadcasts; one rescan covers them all. */
     private val rescanPending = AtomicBoolean(false)
 
     override suspend fun refresh(reason: RefreshReason) {
         if (reason == RefreshReason.PACKAGES_CHANGED) {
-            if (!rescanPending.compareAndSet(false, true)) return // one is already queued
+            if (!rescanPending.compareAndSet(false, true)) return
             try {
                 delay(500)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                rescanPending.set(false); throw e
+            } catch (e: CancellationException) {
+                rescanPending.set(false)
+                throw e
             }
         }
         withContext(worker) { rebuild(reason) }
@@ -187,7 +189,6 @@ class HomeRepositoryImpl(
             if (reason == RefreshReason.PACKAGES_CHANGED) rescanPending.set(false)
             when {
                 reason == RefreshReason.PACKAGES_CHANGED || reason == RefreshReason.COLD_START || apps.apps.value.isEmpty() -> apps.reload()
-                // Pin/hide/order: re-sort the last scan so the snapshot's pin flags are current.
                 reason == RefreshReason.SETTINGS_CHANGED -> apps.reload(rescan = false)
             }
             ingestUsage(force = reason == RefreshReason.COLD_START)
@@ -202,20 +203,16 @@ class HomeRepositoryImpl(
         }
     }
 
-    /** Continue watching was just cleared: rebuild now and write the L2 snapshot without the debounce. */
+    /** For standby: rebuilds and writes the snapshot at once. */
     suspend fun rebuildNow() {
         withContext(worker) { rebuild(RefreshReason.SETTINGS_CHANGED) }
         store.writeNow(_snapshot.value)
     }
 
-    /**
-     * Removal is undoable for [UNDO_MS]: the card is hidden at once (in memory) and the real
-     * delete happens only when the undo window closes. A crash in between brings the card back,
-     * never loses one by accident.
-     */
-    private val pendingRemoval = java.util.concurrent.ConcurrentHashMap<String, ContinueItem>()
+    /** Cards hidden from Home but not deleted yet: a removal can be undone for [UNDO_MS]. */
+    private val pendingRemoval = ConcurrentHashMap<String, ContinueItem>()
     @Volatile private var lastRemoved: ContinueItem? = null
-    private var commitJob: kotlinx.coroutines.Job? = null
+    private var commitJob: Job? = null
 
     override fun removeFromUpNext(item: ContinueItem) {
         lastRemoved?.let { prev -> if (prev.key != item.key) commitRemoval(prev) }
@@ -241,16 +238,16 @@ class HomeRepositoryImpl(
 
     private fun commitRemoval(item: ContinueItem) {
         if (pendingRemoval.remove(item.key) == null) return
-        if (item.source != ContinueSource.WATCHED) settings.update { it.copy(removedUpNext = (it.removedUpNext + item.key).takeLast(100)) }
+        // A watched row is deleted but not remembered as removed: watching the show again brings it back.
+        if (item.source == ContinueSource.WATCHED) {
+            watched?.delete(item.key.removePrefix(WATCHED_KEY))
+            return
+        }
+        settings.update { it.copy(removedUpNext = (it.removedUpNext + item.key).takeLast(100)) }
         if (item.source == ContinueSource.HISTORY) scope.launch { dao.deleteHistory(item.key) }
-        // Watched rows are deleted, not remembered as removed: watching the show again brings it back.
-        if (item.source == ContinueSource.WATCHED) watched?.delete(item.key.removePrefix("w:"))
     }
 
-    /**
-     * UsageStats ingest (binder IPC + a file write): at cold start, then at most once per 10 min.
-     * Launches made from this launcher are recorded at launch time, so ranking stays current.
-     */
+    /** Feeds launches made outside this launcher into the habits, at most every ten minutes unless [force]d. */
     private fun ingestUsage(force: Boolean) {
         val now = System.currentTimeMillis()
         if (!force && now - lastRanking < 10 * 60_000L) return
@@ -259,23 +256,18 @@ class HomeRepositoryImpl(
         if (!habits.seeded) {
             val from = now - 30L * 86_400_000L
             habits.seed(usage.launches(from, now).map { Providers.resolve(it.packageName) to it.timeMillis })
-            prefs.edit().putLong("ingested", now).apply()
         } else {
             val since = prefs.getLong("ingested", now - 86_400_000L)
             for (l in usage.launches(since, now)) habits.ingest(Providers.resolve(l.packageName), l.timeMillis)
-            prefs.edit().putLong("ingested", now).apply()
         }
+        prefs.edit().putLong("ingested", now).apply()
         habits.decay(now)
         habits.save()
     }
 
     /**
-     * The UsageStats fallback for apps that publish no media session (JioHotstar): Home counts
-     * their foreground time since the last clear and, past three minutes, they get their
-     * app-only "Watched X ago" card. Polled at most once a minute — [ingestUsage]'s 10-minute
-     * cadence would not notice a session that just ended. YouTube and Crunchyroll are left
-     * out: they publish real titled sessions. Alias packages (the old JioCinema stub) are
-     * folded into their service's installed package first.
+     * JioHotstar publishes no media session, so time in the foreground stands in for watching it:
+     * see [WatchedStore.noteForeground]. YouTube and Crunchyroll always publish theirs.
      */
     private fun pollForegroundUsage() {
         val w = watched ?: return
@@ -286,14 +278,11 @@ class HomeRepositoryImpl(
         val since = maxOf(settings.settings.value.continueClearedAt, now - FOREGROUND_LOOKBACK_MS)
         val candidates = HashMap<String, ForegroundWatch.Use>()
         for (u in ForegroundWatch.totals(usage.foregroundTransitions(since, now), since, now).values) {
-            val rp = Providers.resolve(u.pkg)
-            if (rp == WatchedStore.YOUTUBE || rp == WatchedStore.CRUNCHYROLL) continue
-            if (Providers.byPackage(rp) == null) continue
-            val acc = candidates[rp]
-            candidates[rp] = if (acc == null) u.copy(pkg = rp)
-                else ForegroundWatch.Use(rp, acc.totalMs + u.totalMs, maxOf(acc.lastEnd, u.lastEnd))
+            val pkg = Providers.resolve(u.pkg)
+            if (pkg == WatchedStore.YOUTUBE || pkg == WatchedStore.CRUNCHYROLL || Providers.byPackage(pkg) == null) continue
+            candidates.merge(pkg, u.copy(pkg = pkg)) { a, b -> ForegroundWatch.Use(pkg, a.totalMs + b.totalMs, maxOf(a.lastEnd, b.lastEnd)) }
         }
-        if (candidates.isNotEmpty()) w.noteForeground(candidates)
+        w.noteForeground(candidates)
     }
 
     private suspend fun build(): HomeSnapshot {
@@ -302,97 +291,81 @@ class HomeRepositoryImpl(
         val s = settings.settings.value
         val visible = apps.visible()
         val byPkg = visible.associateBy { it.id.packageName }
-        val ranked = stableRanking(visible, s.pinned, now, time).mapNotNull { byPkg[it] }.take(6)
-
-        val removed = s.removedUpNext.toHashSet().apply { addAll(pendingRemoval.keys) }
-        val items = ArrayList<ContinueItem>(3)
-        if (s.showUpNext) {
-            when (val wn = watchNext.read()) {
-                is WatchNextAdapter.Result.Rows -> {
-                    watchNextStatus = "open (${wn.rows.size} rows)"
-                    for (r in wn.rows) {
-                        if (ContinueCleaner.clearedWatchNext(r.lastEngagement, s.continueClearedAt)) continue
-                        val item = fromWatchNext(r, byPkg) ?: continue
-                        if (item.key !in removed && items.none { it.key == item.key }) items.add(item)
-                        if (items.size == 3) break
-                    }
-                }
-                is WatchNextAdapter.Result.Closed -> watchNextStatus = "closed: ${wn.why}"
-            }
-            if (items.size < 3) {
-                // What was actually watched (media sessions) and titles opened from this launcher,
-                // newest first. Never bare apps: an app without a title is not something to continue.
-                val cands = ArrayList<Pair<Long, ContinueItem>>()
-                val history = dao.history(10)
-                val rows = watched?.recent(20).orEmpty()
-                val watchedItems = ArrayList<Pair<Long, ContinueItem>>(rows.size)
-                for (w in rows) {
-                    if (w.finished) continue
-                    val item = fromWatched(w, byPkg, now, history) ?: continue
-                    if (item.key !in removed) watchedItems += w.updatedAt to item
-                }
-                // One card per service: its titled card wins over the app's own ("Panchayat ·
-                // JioHotstar" beats "JioHotstar · Watched 10 min ago") when both exist.
-                val titled = HashSet<String>()
-                for ((_, i) in watchedItems) {
-                    if (i.source == ContinueSource.WATCHED && !i.key.endsWith(WatchedStore.APP_GROUP)) titled += i.service.packageName
-                }
-                for ((at, item) in watchedItems) {
-                    if (item.key.endsWith(WatchedStore.APP_GROUP) && item.service.packageName in titled) continue
-                    cands += at to item
-                }
-                // Opening a title from Search is not watching it: only "Save for later" makes a card
-                // here. Opened titles name an app's later untitled playback instead (fromAppPlayback).
-                for (h in history) {
-                    if (!h.savedForLater) continue
-                    if (h.key in removed || h.name.isBlank()) continue
-                    val svc = Providers.byPackage(h.servicePackage)?.name ?: byPkg[h.servicePackage]?.label ?: h.servicePackage
-                    cands += h.openedAt to ContinueItem(
-                        key = h.key,
-                        title = TitleRef(h.tmdbId, MediaType.valueOf(h.type), h.name),
-                        service = Providers.resolve(h.servicePackage).let { p -> if (p == h.servicePackage) AppId(h.serviceComponent) else byPkg[p]?.id ?: AppId("$p/") },
-                        serviceName = svc,
-                        name = h.name,
-                        meta = if (h.savedForLater) "$svc · Saved for later" else "$svc · ${ago(now - h.openedAt)}",
-                        progress = null,
-                        artKey = h.art ?: "banner:${Providers.resolve(h.servicePackage)}",
-                        source = ContinueSource.HISTORY,
-                    )
-                }
-                cands.sortByDescending { it.first }
-                for ((_, item) in cands) {
-                    val same = WatchedStore.norm(item.name)
-                    // One card per show or title: the newest of watched / opened from Search wins.
-                    if (items.any { it.key == item.key || WatchedStore.norm(it.name) == same }) continue
-                    items.add(item)
-                    if (items.size == 3) break
-                }
-            }
-        }
-
-        val first = items.firstOrNull()
-        val hero = first?.let { heroFor(it) }
         return HomeSnapshot(
             version = 0,
             slot = TimeSlot.at(time),
-            upNext = items,
-            apps = ranked,
-            hero = hero,
+            upNext = if (s.showUpNext) upNext(s, byPkg, now) else emptyList(),
+            apps = stableRanking(visible, s.pinned, now, time).mapNotNull { byPkg[it] }.take(6),
+            hero = null,
             habitHour = time.hour,
         )
     }
 
+    /** At most three cards: Android's own Watch Next first, then what this launcher knows, newest first. */
+    private suspend fun upNext(s: LauncherSettings, byPkg: Map<String, AppEntry>, now: Long): List<ContinueItem> {
+        val removed = s.removedUpNext.toHashSet().apply { addAll(pendingRemoval.keys) }
+        val items = watchNextItems(s, byPkg).filter { it.key !in removed }.distinctBy { it.key }.take(3).toMutableList()
+        if (items.size == 3) return items
+        val history = dao.history(10)
+        val candidates = watchedItems(byPkg, now, history, removed) + savedItems(byPkg, history, removed)
+        for ((_, item) in candidates.sortedByDescending { it.first }) {
+            val name = WatchedStore.norm(item.name)
+            if (items.any { it.key == item.key || WatchedStore.norm(it.name) == name }) continue
+            items += item
+            if (items.size == 3) break
+        }
+        return items
+    }
+
+    private fun watchNextItems(s: LauncherSettings, byPkg: Map<String, AppEntry>): List<ContinueItem> = when (val r = watchNext.read()) {
+        is WatchNextAdapter.Result.Rows -> {
+            watchNextStatus = "open (${r.rows.size} rows)"
+            r.rows.filterNot { ContinueCleaner.clearedWatchNext(it.lastEngagement, s.continueClearedAt) }.mapNotNull { fromWatchNext(it, byPkg) }
+        }
+        is WatchNextAdapter.Result.Closed -> {
+            watchNextStatus = "closed: ${r.why}"
+            emptyList()
+        }
+    }
+
+    /** What was watched, with when. An app's untitled card gives way to a titled one from the same service. */
+    private suspend fun watchedItems(
+        byPkg: Map<String, AppEntry>, now: Long, history: List<HistoryRow>, removed: Set<String>,
+    ): List<Pair<Long, ContinueItem>> {
+        val rows = watched?.recent(20).orEmpty().filterNot { it.finished }
+        val items = rows.mapNotNull { w -> fromWatched(w, byPkg, now, history)?.takeIf { it.key !in removed }?.let { w to it } }
+        val titled = items.filterNot { (w, _) -> w.appOnly }.mapTo(HashSet()) { (_, item) -> item.service.packageName }
+        return items.filterNot { (w, item) -> w.appOnly && item.service.packageName in titled }.map { (w, item) -> w.updatedAt to item }
+    }
+
+    /**
+     * Titles saved for later, with when. Those merely opened from search make no card: they only
+     * name an app's untitled playback, see [openedBefore].
+     */
+    private fun savedItems(byPkg: Map<String, AppEntry>, history: List<HistoryRow>, removed: Set<String>): List<Pair<Long, ContinueItem>> =
+        history.filter { it.savedForLater && it.key !in removed && it.name.isNotBlank() }.map { h ->
+            val pkg = Providers.resolve(h.servicePackage)
+            val svc = Providers.byPackage(h.servicePackage)?.name ?: byPkg[h.servicePackage]?.label ?: h.servicePackage
+            h.openedAt to ContinueItem(
+                key = h.key,
+                title = TitleRef(h.tmdbId, MediaType.valueOf(h.type), h.name),
+                service = if (pkg == h.servicePackage) AppId(h.serviceComponent) else byPkg[pkg]?.id ?: AppId("$pkg/"),
+                serviceName = svc,
+                name = h.name,
+                meta = "Saved for later on $svc",
+                progress = null,
+                artKey = h.art ?: "banner:$pkg",
+                source = ContinueSource.HISTORY,
+            )
+        }
+
     private var rankKey: String? = null
     private var rankOrder: List<String> = emptyList()
 
-    /**
-     * Home's app order changes only when the hour (of the week) changes, or apps / pins change:
-     * never because an app was just opened. Launches still update the habit scores, which show
-     * from the next hour on. Aliases (the old JioCinema stub when JioHotstar is installed) are left out.
-     */
+    /** Home's app order. It moves only on the hour or when apps or pins change, never because an app was just opened. */
     private fun stableRanking(visible: List<AppEntry>, pinned: List<String>, now: Long, time: LocalTime): List<String> {
         val pkgs = visible.map { it.id.packageName }.filter { Providers.resolve(it) == it }
-        val day = java.time.LocalDate.now().dayOfWeek.value
+        val day = LocalDate.now().dayOfWeek.value
         val key = "$day/${time.hour}|" + pinned.joinToString(",") + "|" + pkgs.sorted().hashCode()
         if (key != rankKey) {
             rankOrder = habits.rank(pkgs, pinned, now)
@@ -401,106 +374,114 @@ class HomeRepositoryImpl(
         return rankOrder
     }
 
-    /** "Crunchyroll · S1 E3 · 18 min left", "YouTube · 6 min left", "Netflix · 2 h ago". */
-    private fun fromWatched(w0: WatchedRow, byPkg: Map<String, AppEntry>, now: Long, history: List<HistoryRow>): ContinueItem? {
-        // The old JioCinema stub plays nothing itself any more: its rows belong to JioHotstar.
-        val w = Providers.resolve(w0.pkg).let { p -> if (p != w0.pkg && byPkg[p] != null) w0.copy(pkg = p) else w0 }
+    /** The package whose app is on this TV: rows of the old JioCinema app belong to JioHotstar. */
+    private fun currentPackage(pkg: String, byPkg: Map<String, AppEntry>): String = Providers.resolve(pkg).takeIf { it in byPkg } ?: pkg
+
+    private fun fromWatched(row: WatchedRow, byPkg: Map<String, AppEntry>, now: Long, history: List<HistoryRow>): ContinueItem? {
+        val w = row.copy(pkg = currentPackage(row.pkg, byPkg))
         val app = byPkg[w.pkg] ?: return null
         val svc = Providers.byPackage(w.pkg)?.name ?: app.label
         if (w.appOnly) return fromAppPlayback(w, app, svc, now, history)
-        val progress = if (w.durationMs > 0) (w.positionMs.toFloat() / w.durationMs).coerceIn(0f, 1f) else null
-        val left = if (w.durationMs > 0) ((w.durationMs - w.positionMs) / 60_000L).toInt().coerceAtLeast(1) else null
-        val se = when {
-            w.season != null && w.episode != null -> "S${w.season} E${w.episode}"
-            w.episode != null -> "E${w.episode}"
-            else -> null
-        }
-        val meta = listOfNotNull(svc, se, left?.let { "${duration(it)} left" } ?: ago(now - w.updatedAt)).joinToString(" · ")
+        val left = minutesLeft(w.positionMs, w.durationMs)?.coerceAtLeast(1)
+        val state = left?.let { "${durationText(it)} left on $svc" } ?: "Watched on $svc ${ago(now - w.updatedAt)}"
+        // The picture looked up for these two is better than the session's: YouTube's is a small
+        // bitmap, Crunchyroll's the same for every episode.
+        val preferLookedUp = w.pkg == WatchedStore.YOUTUBE || w.pkg == WatchedStore.CRUNCHYROLL
         return ContinueItem(
-            key = "w:" + w.key, title = WatchedStore.ref(w), service = app.id, serviceName = svc,
-            name = w.displayName ?: w.show, meta = meta, progress = progress?.takeIf { it > 0f },
-            // YouTube: the video's own 16:9 thumbnail (found by id) beats the session's small bitmap;
-            // Crunchyroll: the episode's own still (found from its name) beats its generic picture.
-            artKey = (if (w.pkg == WatchedStore.YOUTUBE || w.pkg == WatchedStore.CRUNCHYROLL) w.tmdbArt ?: w.art else w.art ?: w.tmdbArt) ?: "banner:" + w.pkg,
+            key = WATCHED_KEY + w.key, title = WatchedStore.ref(w), service = app.id, serviceName = svc,
+            name = w.displayName ?: w.show,
+            meta = listOfNotNull(episodeText(w.season, w.episode), state).joinToString(". "),
+            progress = progress(w.positionMs, w.durationMs),
+            artKey = (if (preferLookedUp) w.tmdbArt ?: w.art else w.art ?: w.tmdbArt) ?: "banner:${w.pkg}",
             source = ContinueSource.WATCHED,
             intentUri = WatchedStore.PREFIX + w.key, season = w.season, episode = w.episode, minutesLeft = left,
             subtitle = w.episodeTitle,
         )
     }
 
-    /**
-     * Netflix, Prime…: they play without saying what. The card is the app's banner under its own
-     * name: "Netflix" · "23 min left" with a bar when the app's numbers are sane, else
-     * "Netflix" · "Watched 2 h ago". OK goes straight back into the app.
-     */
+    /** Netflix and Prime Video play without saying what: the card is the app, or the title last opened in it. */
     private fun fromAppPlayback(w: WatchedRow, app: AppEntry, svc: String, now: Long, history: List<HistoryRow>): ContinueItem {
-        val known = w.durationMs > 0 && w.positionMs in 1 until w.durationMs
-        val progress = if (known) w.positionMs.toFloat() / w.durationMs else null
-        val left = if (known) ((w.durationMs - w.positionMs) / 60_000L).toInt().coerceAtLeast(1) else null
-        val meta = left?.let { "${duration(it)} left" } ?: "Watched ${ago(now - w.updatedAt)}"
-        // The app says nothing about what played, but if a title was opened in it from Search just
-        // before, that is what is playing: "Panchayat · Prime Video" with the show's art.
+        val known = w.positionMs in 1 until w.durationMs
+        val left = if (known) minutesLeft(w.positionMs, w.durationMs)?.coerceAtLeast(1) else null
         val opened = openedBefore(w, history)
+        val ago = ago(now - w.updatedAt)
         return ContinueItem(
-            key = "w:" + w.key, title = opened?.let { TitleRef(it.tmdbId, MediaType.valueOf(it.type), it.name) },
+            key = WATCHED_KEY + w.key, title = opened?.let { TitleRef(it.tmdbId, MediaType.valueOf(it.type), it.name) },
             service = app.id, serviceName = svc,
-            name = opened?.name ?: svc, meta = opened?.let { "$svc · $meta" } ?: meta, progress = progress,
-            artKey = opened?.art ?: ("banner:" + w.pkg), source = ContinueSource.WATCHED,
+            name = opened?.name ?: svc,
+            meta = when {
+                left != null -> "${durationText(left)} left on $svc"
+                opened != null -> "Watched on $svc $ago"
+                else -> "Watched $ago"
+            },
+            progress = if (known) progress(w.positionMs, w.durationMs) else null,
+            artKey = opened?.art ?: "banner:${w.pkg}", source = ContinueSource.WATCHED,
             intentUri = WatchedStore.PREFIX + w.key, minutesLeft = left,
         )
     }
 
-    /** The title last opened (from Search / a title page) in the same service shortly before [w] played. */
+    /** The title last opened from this launcher in the same service shortly before [w] played. */
     private fun openedBefore(w: WatchedRow, history: List<HistoryRow>): HistoryRow? {
         val provider = Providers.byPackage(w.pkg)
         return history.filter { h ->
             !h.savedForLater && h.name.isNotBlank() &&
                 (h.servicePackage == w.pkg || (provider != null && Providers.byPackage(h.servicePackage) == provider)) &&
                 h.openedAt <= w.updatedAt && w.updatedAt - h.openedAt < OPENED_WINDOW_MS
-        }.maxByOrNull { it.openedAt }?.takeIf { runCatching { MediaType.valueOf(it.type) }.isSuccess }
+        }.maxByOrNull { it.openedAt }
     }
 
-    private fun fromWatchNext(r0: WatchNextRow, byPkg: Map<String, AppEntry>): ContinueItem? {
-        val r = Providers.resolve(r0.packageName).let { p -> if (p != r0.packageName && byPkg[p] != null) r0.copy(packageName = p) else r0 }
-        val app = byPkg[r.packageName] ?: return null
-        val svc = Providers.byPackage(r.packageName)?.name ?: app.label
-        val progress = if (r.durationMs > 0) (r.positionMs.toFloat() / r.durationMs).coerceIn(0f, 1f) else null
-        val left = if (r.durationMs > 0) ((r.durationMs - r.positionMs) / 60_000L).toInt() else null
-        val s = r.season?.toIntOrNull(); val e = r.episode?.toIntOrNull()
-        val meta = when {
-            s != null && e != null -> "$svc · S$s E$e"
-            left != null -> "$svc · ${duration(left)} left"
-            else -> svc
-        }
+    private fun fromWatchNext(r: WatchNextRow, byPkg: Map<String, AppEntry>): ContinueItem? {
+        val pkg = currentPackage(r.packageName, byPkg)
+        val app = byPkg[pkg] ?: return null
+        val svc = Providers.byPackage(pkg)?.name ?: app.label
+        val left = minutesLeft(r.positionMs, r.durationMs)
+        val season = r.season?.toIntOrNull()
+        val episode = r.episode?.toIntOrNull()
         return ContinueItem(
             key = "wn:" + r.id, title = null, service = app.id, serviceName = svc,
-            name = r.title, meta = meta, progress = progress?.takeIf { it > 0f },
-            artKey = r.artUri ?: "banner:" + r.packageName, source = ContinueSource.WATCH_NEXT,
-            intentUri = r.intentUri, season = s, episode = e, minutesLeft = left,
+            name = r.title,
+            meta = when {
+                season != null && episode != null -> "${episodeText(season, episode)} on $svc"
+                left != null -> "${durationText(left)} left on $svc"
+                else -> "On $svc"
+            },
+            progress = progress(r.positionMs, r.durationMs),
+            artKey = r.artUri ?: "banner:$pkg", source = ContinueSource.WATCH_NEXT,
+            intentUri = r.intentUri, season = season, episode = episode, minutesLeft = left,
         )
+    }
+
+    private fun progress(positionMs: Long, durationMs: Long): Float? =
+        if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f).takeIf { it > 0f } else null
+
+    private fun minutesLeft(positionMs: Long, durationMs: Long): Int? =
+        if (durationMs > 0) ((durationMs - positionMs) / 60_000L).toInt() else null
+
+    private fun episodeText(season: Int?, episode: Int?): String? = when {
+        episode == null -> null
+        season == null -> "Episode $episode"
+        else -> "Season $season, episode $episode"
+    }
+
+    /** Home moves these texts on as time passes and knows their exact wording (aged() in HomeScreen.kt). */
+    private fun ago(ms: Long): String {
+        val m = ms / 60_000L
+        return when {
+            m < 2 -> "just now"
+            m < 60 -> "$m min ago"
+            m < 48 * 60 -> "${m / 60} h ago"
+            else -> "${m / (24 * 60)} days ago"
+        }
     }
 
     companion object {
         /** How long a removed card can be brought back. */
         const val UNDO_MS = 5_500L
-        /** Foreground-time fallback: poll cadence, and how far back foreground time counts. */
+        /** What a card's key starts with when the rest is a [WatchedRow.key]. */
+        internal const val WATCHED_KEY = "w:"
         private const val FOREGROUND_POLL_MS = 60_000L
         private const val FOREGROUND_LOOKBACK_MS = 24L * 3_600_000L
         /** An untitled playback this soon after a title was opened in the same app is that title. */
         private const val OPENED_WINDOW_MS = 4 * 60 * 60_000L
-
-        fun heroFor(it: ContinueItem): HeroInfo = it.hero()
-
-        fun duration(min: Int): String = if (min >= 60) "${min / 60}h %02dm".format(min % 60) else "$min min"
-
-        fun ago(ms: Long): String {
-            val m = ms / 60_000L
-            return when {
-                m < 2 -> "just now"
-                m < 60 -> "$m min ago"
-                m < 48 * 60 -> "${m / 60} h ago"
-                else -> "${m / (24 * 60)} days ago"
-            }
-        }
     }
 }

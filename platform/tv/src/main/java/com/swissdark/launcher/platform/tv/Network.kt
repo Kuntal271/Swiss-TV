@@ -10,10 +10,10 @@ import android.net.wifi.WifiManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** "Wi-Fi · Connected" for headers and "Wi-Fi · <name>" for quick settings. */
+/** The network: [status] says whether there is one, [name] is "<kind> · <network or state>", which the quick settings put in words. */
 class NetworkAdapter(private val context: Context) {
     private val cm = context.getSystemService(ConnectivityManager::class.java)
-    private val _status = MutableStateFlow("Network · Checking")
+    private val _status = MutableStateFlow("Checking the network")
     private val _name = MutableStateFlow("Network · Checking")
     val status: StateFlow<String> = _status
     val name: StateFlow<String> = _name
@@ -29,22 +29,20 @@ class NetworkAdapter(private val context: Context) {
     }
 
     private fun update(caps: NetworkCapabilities?) {
-        when {
-            caps == null -> {
-                _status.value = "Offline"; _name.value = "Not connected"
-            }
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> {
-                _status.value = "Ethernet · Connected"; _name.value = "Ethernet · Wired"
-            }
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
-                _status.value = "Wi-Fi · Connected"
-                val ssid = (caps.transportInfo as? WifiInfo)?.ssid?.trim('"')
-                    ?: @Suppress("DEPRECATION") context.getSystemService(WifiManager::class.java)?.connectionInfo?.ssid?.trim('"')
-                _name.value = if (ssid.isNullOrBlank() || ssid == WifiManager.UNKNOWN_SSID.trim('<', '>') || ssid.startsWith("<")) "Wi-Fi · Connected" else "Wi-Fi · $ssid"
-            }
-            else -> {
-                _status.value = "Network · Connected"; _name.value = "Network · Connected"
-            }
+        val (status, name) = when {
+            caps == null -> "Offline" to "Not connected"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Connected by cable" to "Ethernet · Wired"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Connected to Wi-Fi" to "Wi-Fi · ${ssid(caps) ?: "Connected"}"
+            else -> "Connected" to "Network · Connected"
         }
+        _status.value = status
+        _name.value = name
+    }
+
+    /** Null when Android withholds the name: it then reports "<unknown ssid>". */
+    private fun ssid(caps: NetworkCapabilities): String? {
+        val ssid = (caps.transportInfo as? WifiInfo)?.ssid
+            ?: @Suppress("DEPRECATION") context.getSystemService(WifiManager::class.java)?.connectionInfo?.ssid
+        return ssid?.trim('"')?.takeUnless { it.isBlank() || it.startsWith("<") }
     }
 }

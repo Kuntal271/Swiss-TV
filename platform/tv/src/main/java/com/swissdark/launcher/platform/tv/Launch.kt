@@ -9,14 +9,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 
-/** Every Intent the launcher fires lives here. */
+/** Starts other apps. */
 class LaunchAdapter(private val context: Context, private val packages: PackagesAdapter) {
     private val pm = context.packageManager
 
-    /**
-     * Activity options for the next start (set by the UI: a scale-up from the clicked tile).
-     * Null or returning null = the system's default transition.
-     */
+    /** Set by the UI: the transition for the next start. Null, or returning null, means the system's own. */
     var launchOptions: (() -> Bundle?)? = null
 
     fun start(i: Intent): Boolean = try {
@@ -29,7 +26,7 @@ class LaunchAdapter(private val context: Context, private val packages: Packages
         false
     }
 
-    fun launchComponent(component: String): Boolean = packages.launchIntent(component)?.let { start(it) } ?: false
+    fun launchComponent(component: String): Boolean = packages.launchIntent(component)?.let(::start) ?: false
 
     fun launchPackage(pkg: String): Boolean {
         val i = pm.getLeanbackLaunchIntentForPackage(pkg) ?: pm.getLaunchIntentForPackage(pkg) ?: return false
@@ -47,7 +44,7 @@ class LaunchAdapter(private val context: Context, private val packages: Packages
     }
 
     /** The routes a streaming app might take a title search through, best first. */
-    fun searchIntents(pkg: String, query: String): List<Intent> {
+    private fun searchIntents(pkg: String, query: String): List<Intent> {
         val q = Uri.encode(query)
         val out = ArrayList<Intent>()
         when (pkg) {
@@ -61,20 +58,16 @@ class LaunchAdapter(private val context: Context, private val packages: Packages
         return out
     }
 
-    /** Checked once per app on the TV and stored, so we never try a route that cannot resolve. */
-    fun acceptsSearch(pkg: String): Boolean =
-        searchIntents(pkg, "test").any { pm.resolveActivity(it, PackageManager.MATCH_DEFAULT_ONLY) != null }
+    private fun resolves(i: Intent) = pm.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY) != null
 
-    fun search(pkg: String, query: String): Boolean {
-        for (i in searchIntents(pkg, query)) {
-            if (pm.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY) != null && start(i)) return true
-        }
-        return false
+    fun acceptsSearch(pkg: String): Boolean = searchIntents(pkg, "test").any(::resolves)
+
+    fun search(pkg: String, query: String): Boolean = searchIntents(pkg, query).any { resolves(it) && start(it) }
+
+    fun youtube(videoKey: String): Boolean {
+        val url = "https://www.youtube.com/watch?v=$videoKey"
+        return openUri(url, "com.google.android.youtube.tv") || openUri(url, null)
     }
-
-    fun youtube(videoKey: String): Boolean =
-        start(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$videoKey")).setPackage("com.google.android.youtube.tv")) ||
-            start(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$videoKey")))
 
     fun systemSettings(): Boolean = start(Intent(Settings.ACTION_SETTINGS))
 }

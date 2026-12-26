@@ -11,11 +11,8 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /**
- * "When I turn off the TV, Continue watching should be cleared."
- *
- * Deletes everything that feeds the row (watched + app-playback rows and their thumbnails,
- * titles opened from this launcher), hides Watch Next rows engaged before now, and rebuilds the
- * Home snapshot so the row is empty (Home hides it) when the TV wakes.
+ * Empties Continue watching when the TV goes off. Android's Watch Next rows belong to other apps,
+ * so those are hidden rather than deleted.
  */
 class ContinueCleaner(
     private val enabled: () -> Boolean,
@@ -23,9 +20,9 @@ class ContinueCleaner(
     private val log: (String) -> Unit = { Log.i(TAG, it) },
 ) {
     interface Ops {
-        /** Watched + app-playback rows and cached thumbnails; returns rows/files removed. */
+        /** Returns how many rows and thumbnails went. */
         suspend fun deleteWatched(): Int
-        /** Launcher history (titles opened from Search / title pages). */
+        /** Titles opened or saved from this launcher. */
         suspend fun deleteHistory(): Int
         fun markCleared(at: Long)
         suspend fun rebuild()
@@ -51,9 +48,7 @@ class ContinueCleaner(
 
     companion object {
         const val TAG = "SwissContinue"
-        const val DEBUG_ACTION = "com.swissdark.launcher.DEBUG_SCREEN_OFF"
 
-        /** Watch Next rows belong to other apps, so they are hidden rather than deleted. */
         fun clearedWatchNext(lastEngagement: Long, clearedAt: Long): Boolean =
             clearedAt > 0 && lastEngagement in 1..clearedAt
 
@@ -62,14 +57,8 @@ class ContinueCleaner(
 }
 
 /**
- * Runtime receiver for the TV going off. Registered by a long-lived component (the bound
- * notification listener keeps the process alive), since SCREEN_OFF cannot be declared in the manifest.
- *
- * - SCREEN_OFF: sent when the TV leaves the interactive state (standby / TCL suspend). Starting
- *   the screensaver (a dream) keeps the TV interactive and sends DREAMING_STARTED instead, which
- *   is deliberately not handled: a screensaver is not "TV off".
- * - SHUTDOWN: power cut from the menu. Boot is handled by BootReceiver.
- * - SCREEN_ON: recording of media sessions resumes.
+ * Tells when the TV goes off (standby or shutdown) and on again. A screensaver is not off, and
+ * Android sends no SCREEN_OFF for it. SCREEN_OFF cannot be declared in the manifest.
  */
 class PowerEvents(
     private val onOff: (reason: String, done: () -> Unit) -> Unit,
@@ -78,7 +67,7 @@ class PowerEvents(
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_SCREEN_OFF, Intent.ACTION_SHUTDOWN -> {
-                // The device may suspend right away: keep the broadcast open until the clear is written.
+                // The TV may suspend as soon as the broadcast is over.
                 val pending = goAsync()
                 onOff(intent.action!!.substringAfterLast('.')) { pending.finish() }
             }

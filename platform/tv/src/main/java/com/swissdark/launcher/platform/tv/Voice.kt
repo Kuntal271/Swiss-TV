@@ -9,7 +9,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
-/** SpeechRecognizer wrapper. Main thread only. Needs RECORD_AUDIO (granted by setup.sh). */
+/** Speech recognition. Main thread only. */
 class VoiceAdapter(private val context: Context) {
     private var recognizer: SpeechRecognizer? = null
 
@@ -49,7 +49,7 @@ class VoiceAdapter(private val context: Context) {
         )
     }
 
-    /** A finished session unbinds from the recognition service right away, not at the next listen. */
+    /** Unbinds from the recognition service as soon as the session is over. */
     private fun release(r: SpeechRecognizer) {
         if (recognizer === r) recognizer = null
         r.destroy()

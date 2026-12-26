@@ -8,9 +8,11 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
-/** Trending, new titles, where to watch: once a day on Wi-Fi (unmetered). */
+/** Expires old titles and refreshes the trending lists, once a day on an unmetered network. */
 class DailyRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val g = DataGraph.instance ?: return Result.retry()
@@ -19,23 +21,19 @@ class DailyRefreshWorker(context: Context, params: WorkerParameters) : Coroutine
             g.search.trending(daily = false)
             g.search.trending(daily = true)
             Result.success()
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            // TMDB down or no route: a couple of retries, then wait for tomorrow's run instead
-            // of backing off for hours (each retry is a wakeup with the network up).
+            // Every retry is a wakeup with the network up: after two, wait for tomorrow's run.
             if (runAttemptCount < 2) Result.retry() else Result.success()
         }
     }
 
     companion object {
-        /**
-         * Called from startBackground on the main thread: WorkManager's first getInstance
-         * opens its database and schedulers, so do it on a background thread.
-         */
+        /** WorkManager's first getInstance opens its database, hence the thread. */
         fun schedule(context: Context) {
             val app = context.applicationContext
-            kotlin.concurrent.thread(name = "work-schedule", isDaemon = true) { runCatching { enqueue(app) } }
+            thread(name = "work-schedule", isDaemon = true) { runCatching { enqueue(app) } }
         }
 
         private fun enqueue(context: Context) {

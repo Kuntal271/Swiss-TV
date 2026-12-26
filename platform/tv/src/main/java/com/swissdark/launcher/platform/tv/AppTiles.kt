@@ -12,11 +12,11 @@ import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.util.DisplayMetrics
+import android.util.Xml
 import com.swissdark.launcher.domain.Providers
 import org.xmlpull.v1.XmlPullParser
 import java.util.concurrent.ConcurrentHashMap
 
-/** An installed icon pack (ADW / Nova style). */
 data class IconPackInfo(val packageName: String, val label: String)
 
 /**
@@ -42,7 +42,7 @@ object IconPacks {
     private val loaded = ConcurrentHashMap<String, IconPack>()
     private val failed: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    /** The pack, its appfilter parsed once. Null when it is not installed or has no appfilter. */
+    /** Null when the pack is not installed or has no appfilter. */
     fun load(context: Context, pkg: String): IconPack? {
         if (pkg.isEmpty() || pkg in failed) return null
         loaded[pkg]?.let { return it }
@@ -57,7 +57,8 @@ object IconPacks {
 
     /** Packages changed: a pack may have been installed, updated or removed. */
     fun forget() {
-        loaded.clear(); failed.clear()
+        loaded.clear()
+        failed.clear()
     }
 
     private fun readAppFilter(res: Resources, pkg: String): AppFilter {
@@ -69,7 +70,7 @@ object IconPacks {
         }
         return runCatching {
             res.assets.open("appfilter.xml").use { input ->
-                val p = android.util.Xml.newPullParser()
+                val p = Xml.newPullParser()
                 p.setInput(input, null)
                 AppFilter.parse(p)
             }
@@ -78,7 +79,7 @@ object IconPacks {
 }
 
 class IconPack internal constructor(val packageName: String, private val res: Resources, private val filter: AppFilter) {
-    /** The pack's icon for [component] ("pkg/.Cls" or "pkg/pkg.Cls"), at high density. */
+    /** The pack's icon for [component] ("pkg/.Cls" or "pkg/pkg.Cls"). */
     fun icon(component: String): Drawable? {
         val name = filter.drawableFor(component) ?: return null
         @Suppress("DiscouragedApi")
@@ -90,9 +91,8 @@ class IconPack internal constructor(val packageName: String, private val res: Re
 }
 
 /**
- * appfilter.xml: `<item component="ComponentInfo{pkg/cls}" drawable="name"/>`. Looked up by the
- * exact component first, then by package (TV activities often differ from the phone ones packs
- * are drawn for).
+ * appfilter.xml: `<item component="ComponentInfo{pkg/cls}" drawable="name"/>`. Looked up by
+ * component, then by package: TV activities often differ from the phone ones packs are drawn for.
  */
 class AppFilter private constructor(private val byComponent: Map<String, String>, private val byPackage: Map<String, String>) {
     val isEmpty: Boolean get() = byComponent.isEmpty()
@@ -141,25 +141,22 @@ class AppFilter private constructor(private val byComponent: Map<String, String>
 }
 
 /**
- * Draws tile art when an app has no TV banner: its launcher icon (or icon pack icon) large and
- * centred on the app's colour. Adaptive icons keep their own background layer; other icons get
- * their brand colour (Providers) or the average colour of the icon.
+ * Draws an app's icon large and centred on the app's colour. Adaptive icons keep their own
+ * background layer; others get the service's brand colour or the icon's average colour.
  */
 internal object IconTileRenderer {
-    /** [iconPack] "" = the app's own launcher icon; otherwise that pack's icon only. */
+    /** With an [iconPack], only that pack's icon will do: null when it has none for this app. */
     fun render(context: Context, component: String, iconPack: String, width: Int, height: Int): Bitmap? {
-        val pm = context.packageManager
         val cn = ComponentName.unflattenFromString(component) ?: return null
-        // With a pack: only the pack's icon (null if it has none, so the banner can be used).
-        val d = if (iconPack.isNotEmpty()) IconPacks.load(context, iconPack)?.icon(component) ?: return null
-        else appIcon(pm, cn) ?: return null
+        val d = (if (iconPack.isNotEmpty()) IconPacks.load(context, iconPack)?.icon(component) else appIcon(context.packageManager, cn))
+            ?: return null
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         if (d is AdaptiveIconDrawable) {
             // 108-unit layers with a 72-unit safe zone: the logo spans about 80 % of the height.
             val bg = d.background
             if (bg is ColorDrawable || bg == null) c.drawColor(fill(bg?.let { colorOf(it) } ?: Color.DKGRAY))
-            else drawCentered(c, bg, width.toFloat().coerceAtLeast(height.toFloat()))
+            else drawCentered(c, bg, maxOf(width, height).toFloat())
             d.foreground?.let { drawCentered(c, it, height * 1.2f) }
         } else {
             val brand = Providers.byPackage(cn.packageName)?.color?.toInt()
@@ -183,7 +180,7 @@ internal object IconTileRenderer {
         d.draw(c)
     }
 
-    /** Opaque, never pure white: a tile must read as a tile on the dark page. */
+    /** Opaque, and never pure white. */
     private fun fill(color: Int): Int {
         val r = Color.red(color); val g = Color.green(color); val b = Color.blue(color)
         val k = if ((r * 299 + g * 587 + b * 114) / 1000 > 235) 0.9f else 1f
@@ -200,13 +197,13 @@ internal object IconTileRenderer {
         val px = IntArray(n * n)
         b.getPixels(px, 0, n, 0, 0, n, n)
         b.recycle()
-        var r = 0L; var g = 0L; var bl = 0L; var w = 0L
+        var red = 0L; var green = 0L; var blue = 0L; var weight = 0L
         for (p in px) {
             val a = p ushr 24
             if (a < 128) continue
-            r += Color.red(p) * a; g += Color.green(p) * a; bl += Color.blue(p) * a; w += a
+            red += Color.red(p) * a; green += Color.green(p) * a; blue += Color.blue(p) * a; weight += a
         }
-        if (w == 0L) return Color.DKGRAY
-        return Color.rgb((r / w).toInt(), (g / w).toInt(), (bl / w).toInt())
+        if (weight == 0L) return Color.DKGRAY
+        return Color.rgb((red / weight).toInt(), (green / weight).toInt(), (blue / weight).toInt())
     }
 }
