@@ -3,9 +3,8 @@ package com.swissdark.launcher.core.focus
 import android.view.KeyEvent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
@@ -16,18 +15,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
@@ -41,13 +33,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-/** How an item shows focus. RING: the shared amber ring layer. SELF: the item restyles itself. */
-enum class FocusStyle { RING, SELF }
-
 /**
- * One screen's focus: item rects, the precomputed graph, the ring and the scroll offset.
- * A D-pad press reads one array entry and writes one integer; the ring moves by changing
- * draw-phase floats only, so nothing is recomposed or measured.
+ * One screen's focus: item rects, the precomputed graph, how focused each item is, and the scroll
+ * offset. A D-pad press reads one array entry and writes one integer; items restyle themselves
+ * from draw-phase floats, so nothing is recomposed or measured.
  */
 @Stable
 class FocusScreenState internal constructor(
@@ -59,10 +48,7 @@ class FocusScreenState internal constructor(
     var count = count
         private set
     private var rects = FloatArray(count * 4)
-    private var styles = arrayOfNulls<FocusStyle>(count)
     private var scrolls = BooleanArray(count)
-    private var scales = BooleanArray(count)
-    private var scaleTo = FloatArray(count)     // per-item focus scale; 0 = the screen's focusScale
     private var seen = BooleanArray(count)
     /** The live node that registered each index (an item that leaves composition clears only its own slot). */
     private var owners = arrayOfNulls<Any>(count)
@@ -70,60 +56,46 @@ class FocusScreenState internal constructor(
     private val live = ArrayList<FocusItemNode>()
     private var dirty = true
 
-    // Ring, in root px. Read only in the draw phase.
-    private val ringX = mutableFloatStateOf(0f)
-    private val ringY = mutableFloatStateOf(0f)
-    private val ringW = mutableFloatStateOf(0f)
-    private val ringH = mutableFloatStateOf(0f)
-    private val ringAlpha = mutableFloatStateOf(0f)
+    // The item gaining focus runs from curFrom to 1, the one losing it from prevFrom to 0, both on
+    // one spring. Above 1 while the spring overshoots.
+    private val cur = mutableIntStateOf(-1)
+    private val prev = mutableIntStateOf(-1)
+    private val progress = mutableFloatStateOf(1f)
     private val anim = Animatable(1f)
     private var animJob: Job? = null
-    private val from = FloatArray(4)
-    private val to = FloatArray(4)
+    private var curFrom = 0f
+    private var prevFrom = 0f
 
-    // Focus scale, read in the draw phase only. The item that gains focus grows from curFrom to
-    // curTo and the one that lost it shrinks back to 1, both on the ring's own 0..1 progress, so
-    // ring and item always move together.
-    private val scaleCur = mutableIntStateOf(-1)
-    private val scalePrev = mutableIntStateOf(-1)
-    private val progress = mutableFloatStateOf(1f)
-    private var curFrom = 1f
-    private var curTo = 1f
-    private var prevFrom = 1f
-    private var ringMoves = false
-    private var ringScrolls = false
+    private val press = Animatable(0f)
+    private val pressed = mutableFloatStateOf(0f)
 
-    /** Scale of a focused item that opted in (focusItem(scale = true)). 1 = no scale. */
-    var focusScale = 1.04f
+    /** False when the user turned animations off. */
+    var animated = true
 
-    /** Current draw scale of [index]; reads snapshot state, so call it from the draw phase. */
-    fun scaleOf(index: Int): Float {
-        // Progress is read only by the two items involved, so an animation frame never
-        // re-evaluates every item's scale.
-        if (index == scaleCur.intValue) return curFrom + (curTo - curFrom) * progress.floatValue
-        if (index == scalePrev.intValue) return prevFrom + (1f - prevFrom) * progress.floatValue
-        return 1f
+    /** How focused [index] is. Springs past 1 on the way in. Reads snapshot state: draw phase only. */
+    fun lift(index: Int): Float = when (index) {
+        cur.intValue -> curFrom + (1f - curFrom) * progress.floatValue
+        prev.intValue -> prevFrom * (1f - progress.floatValue)
+        else -> if (cur.intValue < 0 && engine.focused.intValue == index) 1f else 0f
     }
 
-    /** Per-item scale that only notifies when this item's value changes. */
-    fun scaleState(index: Int): State<Float> = derivedStateOf { scaleOf(index) }
+    /** [lift] within 0..1, for colours. */
+    fun focusFraction(index: Int): Float = if (index < 0) 0f else lift(index).coerceIn(0f, 1f)
 
-    /** The scale [i] grows to when focused (1 = it does not scale). */
-    private fun targetScale(i: Int): Float = if (!scales[i]) 1f else if (scaleTo[i] > 0f) scaleTo[i] else focusScale
-
-    /**
-     * 0..1, how focused [index] is: 1 when focused, 0 when not, and in between on the focus
-     * scale's own progress, so a fill or colour fades exactly with the scale. Draw phase only.
-     */
-    fun focusFraction(index: Int): Float {
-        if (index < 0 || index >= count) return 0f
-        val t = targetScale(index)
-        if (t == 1f) return if (engine.focused.intValue == index) 1f else 0f
-        return ((scaleOf(index) - 1f) / (t - 1f)).coerceIn(0f, 1f)
-    }
-
-    /** [focusFraction] as a state that only notifies when this item's value changes. */
+    fun liftState(index: Int): State<Float> = derivedStateOf { lift(index) }
     fun fractionState(index: Int): State<Float> = derivedStateOf { focusFraction(index) }
+
+    /** 0..1 while OK is held down on [index]. */
+    fun pressOf(index: Int): Float = if (index == engine.focused.intValue) pressed.floatValue else 0f
+
+    private fun pressTo(v: Float) {
+        if (!animated) return
+        scope.launch { press.animateTo(v, if (v > 0f) tween(PRESS_MS) else spring(0.5f, 500f)) { pressed.floatValue = value } }
+    }
+
+    internal fun release() {
+        if (press.targetValue != 0f) pressTo(0f)
+    }
 
     /**
      * Vertical scroll of the scrolling region. Applied as a canvas translation (draw phase only):
@@ -179,10 +151,6 @@ class FocusScreenState internal constructor(
     var snapRows = false
     /** Scroll back to 0 whenever the focused item is visible there (keeps headings above it whole). */
     var preferTop = false
-    var ringOffset = 0f
-    var ringStroke = 6f
-    /** Corner radius of the focus ring, px. Rounded, not sharp: the owner's call. */
-    var ringRadius = 20f
     var enabled = true
 
     private var okDownAt = -1L
@@ -201,24 +169,15 @@ class FocusScreenState internal constructor(
         if (newCount == count) return
         count = newCount
         rects = FloatArray(newCount * 4)
-        styles = arrayOfNulls(newCount)
         scrolls = BooleanArray(newCount)
-        scales = BooleanArray(newCount)
-        scaleTo = FloatArray(newCount)
-        scaleCur.intValue = -1
-        scalePrev.intValue = -1
+        cur.intValue = -1
+        prev.intValue = -1
         seen = BooleanArray(newCount)
         owners = arrayOfNulls(newCount)
         dirty = true
         engine.bind(FocusGraph.EMPTY)
         engine.set(keepIndex.coerceIn(0, (newCount - 1).coerceAtLeast(0)))
         for (k in live.indices) live[k].reRegister()
-    }
-
-    private fun rectOf(i: Int): FloatArray? {
-        if (i < 0 || i >= count) return null
-        val o = i * 4
-        return floatArrayOf(rects[o], rects[o + 1], rects[o + 2], rects[o + 3])
     }
 
     internal fun attach(node: FocusItemNode) {
@@ -236,7 +195,7 @@ class FocusScreenState internal constructor(
         dirty = true
     }
 
-    internal fun register(owner: Any?, index: Int, c: LayoutCoordinates, style: FocusStyle, scrolling: Boolean, scale: Boolean = false, scaleAmount: Float = 0f) {
+    internal fun register(owner: Any?, index: Int, c: LayoutCoordinates, scrolling: Boolean) {
         if (index < 0 || index >= count || !c.isAttached) return
         if (owner != null) owners[index] = owner
         // Scrolling is a canvas translation, so layout positions are already unscrolled.
@@ -244,27 +203,12 @@ class FocusScreenState internal constructor(
         val y = p.y
         val o = index * 4
         val w = c.size.width.toFloat(); val h = c.size.height.toFloat()
-        var changed = styles[index] != style || scrolls[index] != scrolling || scales[index] != scale || scaleTo[index] != scaleAmount || !seen[index]
         if (rects[o] != p.x || rects[o + 1] != y || rects[o + 2] != w || rects[o + 3] != h) {
             rects[o] = p.x; rects[o + 1] = y; rects[o + 2] = w; rects[o + 3] = h
             dirty = true
-            changed = true
         }
-        styles[index] = style
         scrolls[index] = scrolling
-        scales[index] = scale
-        scaleTo[index] = scaleAmount
         seen[index] = true
-        // Global layout passes (a scroll, the hero text reflowing) call this for every item.
-        // Only a real move of the focused item touches the ring, and a running ring animation
-        // is re-targeted rather than snapped.
-        if (changed && index == engine.focused.intValue) {
-            if (animJob?.isActive == true && style == FocusStyle.RING) {
-                ringTarget(index)
-            } else {
-                placeRing(animate = false)
-            }
-        }
     }
 
     private fun ensureGraph() {
@@ -277,7 +221,7 @@ class FocusScreenState internal constructor(
         if (index < 0 || index >= count) return
         engine.set(index)
         ensureVisible(index, animate, held = false)
-        placeRing(animate)
+        settle(animate)
         onFocusChanged(index)
     }
 
@@ -319,76 +263,21 @@ class FocusScreenState internal constructor(
         return if (best == Float.MAX_VALUE) y else best.coerceAtLeast(0f)
     }
 
-    /** The ring's target for item [i]: its rect, grown by the focus scale when the item scales. */
-    private fun ringTarget(i: Int) {
-        val o = i * 4
-        val s = targetScale(i)
-        val w = rects[o + 2]; val h = rects[o + 3]
-        val dy = 0f  // scrolling items: content space; drawRing applies the live scroll
-        val gx = w * (s - 1f) / 2f; val gy = h * (s - 1f) / 2f
-        to[0] = rects[o] - gx; to[1] = rects[o + 1] - dy - gy; to[2] = w + 2 * gx; to[3] = h + 2 * gy
-    }
-
-    private fun placeRing(animate: Boolean) {
+    private fun settle(animate: Boolean) {
         val i = engine.focused.intValue
         animJob?.cancel()
-        if (i < 0 || i >= count) {
-            ringAlpha.floatValue = 0f
-            return
-        }
-        // Hand the scale over from whatever is scaled now (mid-animation values included).
-        val old = scaleCur.intValue
-        val sNew = scaleOf(i)
-        prevFrom = if (old != i && old >= 0) scaleOf(old) else 1f
-        curFrom = sNew
-        curTo = targetScale(i)
-        scalePrev.intValue = if (old != i) old else -1
-        scaleCur.intValue = i
-
-        val ring = styles[i] == FocusStyle.RING
-        val wasVisible = ringAlpha.floatValue > 0f
-        // Moving between scrolled and fixed items: carry the ring's on-screen position over.
-        val nowScrolls = scrolls[i]
-        if (nowScrolls != ringScrolls) {
-            ringY.floatValue += if (nowScrolls) scrollY.floatValue else -scrollY.floatValue
-            ringScrolls = nowScrolls
-        }
-        if (ring) {
-            ringTarget(i)
-            ringAlpha.floatValue = 1f
-        } else {
-            ringAlpha.floatValue = 0f
-        }
-        ringMoves = ring && wasVisible
-        if (!ringMoves && ring) {
-            ringX.floatValue = to[0]; ringY.floatValue = to[1]; ringW.floatValue = to[2]; ringH.floatValue = to[3]
-        }
-        if (!animate || (!ringMoves && curFrom == curTo && prevFrom == 1f)) {
-            progress.floatValue = 1f
-            if (ring) { ringX.floatValue = to[0]; ringY.floatValue = to[1]; ringW.floatValue = to[2]; ringH.floatValue = to[3] }
-            return
-        }
-        from[0] = ringX.floatValue; from[1] = ringY.floatValue; from[2] = ringW.floatValue; from[3] = ringH.floatValue
+        val old = cur.intValue
+        if (i == old && (progress.floatValue == 1f || !animate)) { progress.floatValue = 1f; return }
+        val from = if (old < 0) 0f else lift(i)
+        prevFrom = if (old != i && old >= 0) lift(old) else 0f
+        curFrom = from
+        prev.intValue = if (old != i) old else -1
+        cur.intValue = i
+        if (!animate || !animated) { progress.floatValue = 1f; return }
         progress.floatValue = 0f
         animJob = scope.launch {
             anim.snapTo(0f)
-            anim.animateTo(1f, tween(if (ringScrolls) RING_SCROLL_MS else RING_MS, easing = ScrollEasing)) {
-                val t = value
-                progress.floatValue = t
-                if (ringMoves) {
-                    ringW.floatValue = from[2] + (to[2] - from[2]) * t
-                    ringH.floatValue = from[3] + (to[3] - from[3]) * t
-                    if (ringScrolls) {
-                        // Tiles in a scrolling grid: the ring sits on the new tile at once (growing with
-                        // its scale), never half-way between two rows, however fast the presses come.
-                        ringX.floatValue = to[0] + (to[2] - ringW.floatValue) / 2f
-                        ringY.floatValue = to[1] + (to[3] - ringH.floatValue) / 2f
-                    } else {
-                        ringX.floatValue = from[0] + (to[0] - from[0]) * t
-                        ringY.floatValue = from[1] + (to[1] - from[1]) * t
-                    }
-                }
-            }
+            anim.animateTo(1f, spring(0.58f, 420f)) { progress.floatValue = value }
         }
     }
 
@@ -423,8 +312,8 @@ class FocusScreenState internal constructor(
                 engine.set(r); next = r
             }
             ensureVisible(next, animate = true, held = repeat)
-            // Held keys repeat ~every 50 ms: skip the ring animation so focus never lags.
-            placeRing(animate = !repeat)
+            // Held keys repeat ~every 50 ms: skip the spring so focus never lags.
+            settle(animate = !repeat)
             onFocusChanged(next)
         } else {
             onEdge(cur, dir)
@@ -438,11 +327,14 @@ class FocusScreenState internal constructor(
                     if (e.repeatCount == 0) {
                         okDownAt = e.downTime
                         longFired = false
+                        pressTo(1f)
                     } else if (!longFired && (e.isLongPress || e.eventTime - e.downTime > 500)) {
                         longFired = true
+                        release()
                         onLongClick(engine.focused.intValue)
                     }
                 } else if (e.action == KeyEvent.ACTION_UP) {
+                    release()
                     if (okDownAt >= 0 && !longFired) {
                         recordOrigin(engine.focused.intValue)
                         onClick(engine.focused.intValue)
@@ -460,32 +352,13 @@ class FocusScreenState internal constructor(
         if (i < 0 || i >= count || !seen[i]) return
         val o = i * 4
         val dy = if (scrolls[i]) scrollY.floatValue else 0f
-        val s = targetScale(i)
-        val w = rects[o + 2] * s; val h = rects[o + 3] * s
-        LaunchOrigin.record(rects[o] - (w - rects[o + 2]) / 2f, rects[o + 1] - dy - (h - rects[o + 3]) / 2f, w, h)
+        LaunchOrigin.record(rects[o], rects[o + 1] - dy, rects[o + 2], rects[o + 3])
     }
-
-    internal fun drawRing(scope: androidx.compose.ui.graphics.drawscope.DrawScope, color: Color) {
-        if (ringAlpha.floatValue <= 0f) return
-        val off = ringOffset + ringStroke / 2f
-        var st = stroke
-        if (st.width != ringStroke) { st = Stroke(width = ringStroke); stroke = st }
-        scope.drawRoundRect(
-            color = color,
-            topLeft = Offset(ringX.floatValue - off, ringY.floatValue - off - if (ringScrolls) scrollY.floatValue else 0f),
-            size = Size(ringW.floatValue + off * 2, ringH.floatValue + off * 2),
-            style = st,
-            cornerRadius = CornerRadius(ringRadius, ringRadius),
-        )
-    }
-
-    private var stroke = Stroke(width = 4f)
 
     private companion object {
-        const val EDGE = 24f
+        const val EDGE = 40f
         const val PEEK = 120f
-        const val RING_MS = 180
-        const val RING_SCROLL_MS = 120     // items in a scrolling grid: the ring grows with the tile's scale
+        const val PRESS_MS = 90
         const val SCROLL_MS = 320
         const val SCROLL_HELD_MS = 90
         val ScrollEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
@@ -520,43 +393,22 @@ fun rememberFocusScreen(count: Int, initial: Int = 0, active: Boolean = true): F
     state.resize(count, state.focused)
     DisposableEffect(state, active) {
         if (active) KeyRouter.push(state)
-        onDispose { KeyRouter.remove(state) }
+        onDispose { KeyRouter.remove(state); state.release() }
     }
     return state
 }
 
-/** Root of a focus screen: draws the single ring layer above its content. */
-@Composable
-fun FocusRoot(state: FocusScreenState, ringColor: Color, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    Box(modifier) {
-        content()
-        // The ring lives in its own layer: moving or animating it re-records only this layer,
-        // never the screen underneath.
-        Spacer(Modifier.matchParentSize().graphicsLayer().drawBehind { state.drawRing(this, ringColor) })
-    }
-}
-
-/** Marks a focusable item (or the part of it the ring should surround). */
-fun Modifier.focusItem(
-    state: FocusScreenState,
-    index: Int,
-    style: FocusStyle = FocusStyle.RING,
-    scrolling: Boolean = false,
-    scale: Boolean = false,
-    /** The focused scale for this item; 0 = the screen's focusScale (1.04). */
-    scaleAmount: Float = 0f,
-): Modifier = this then FocusItemElement(state, index, style, scrolling, scale, scaleAmount)
+/** Makes this a focusable item. It draws its own focus from [FocusScreenState.lift]. */
+fun Modifier.focusItem(state: FocusScreenState, index: Int, scrolling: Boolean = false): Modifier =
+    this then FocusItemElement(state, index, scrolling)
 
 private data class FocusItemElement(
     val state: FocusScreenState,
     val index: Int,
-    val style: FocusStyle,
     val scrolling: Boolean,
-    val scale: Boolean,
-    val scaleAmount: Float,
 ) : ModifierNodeElement<FocusItemNode>() {
-    override fun create() = FocusItemNode(state, index, style, scrolling, scale, scaleAmount)
-    override fun update(node: FocusItemNode) = node.update(state, index, style, scrolling, scale, scaleAmount)
+    override fun create() = FocusItemNode(state, index, scrolling)
+    override fun update(node: FocusItemNode) = node.update(state, index, scrolling)
 }
 
 /**
@@ -567,10 +419,7 @@ private data class FocusItemElement(
 internal class FocusItemNode(
     private var state: FocusScreenState,
     private var index: Int,
-    private var style: FocusStyle,
     private var scrolling: Boolean,
-    private var scale: Boolean,
-    private var scaleAmount: Float,
 ) : Modifier.Node(), GlobalPositionAwareModifierNode {
     private var coords: LayoutCoordinates? = null
 
@@ -583,23 +432,23 @@ internal class FocusItemNode(
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         coords = coordinates
-        state.register(this, index, coordinates, style, scrolling, scale, scaleAmount)
+        state.register(this, index, coordinates, scrolling)
     }
 
-    fun update(state: FocusScreenState, index: Int, style: FocusStyle, scrolling: Boolean, scale: Boolean, scaleAmount: Float) {
+    fun update(state: FocusScreenState, index: Int, scrolling: Boolean) {
         if (state !== this.state) {
             this.state.unregister(this, this.index, detach = true)
             state.attach(this)
         } else if (index != this.index) {
             state.unregister(this, this.index, detach = false)
         }
-        this.state = state; this.index = index; this.style = style; this.scrolling = scrolling; this.scale = scale; this.scaleAmount = scaleAmount
+        this.state = state; this.index = index; this.scrolling = scrolling
         reRegister()
     }
 
     fun reRegister() {
         val c = coords ?: return
-        if (isAttached && c.isAttached) state.register(this, index, c, style, scrolling, scale, scaleAmount)
+        if (isAttached && c.isAttached) state.register(this, index, c, scrolling)
     }
 }
 

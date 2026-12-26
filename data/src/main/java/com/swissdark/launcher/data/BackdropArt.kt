@@ -354,8 +354,7 @@ class BackdropArt(
         val up = Bitmap.createScaledBitmap(tiny, SMALL_W, SMALL_H, true)
         if (up !== tiny) tiny.recycle()
         val m = if (up.isMutable) up else up.copy(Bitmap.Config.ARGB_8888, true).also { up.recycle() }
-        // Blurring greys colours out: give the saturation back, and darken less than a photo
-        // (FocusBackdrop's scrims keep the text readable): a wash, not mud.
+        // Blurring greys colours out: give the saturation back, and darken less than a photo.
         val sat = Bitmap.createBitmap(m.width, m.height, Bitmap.Config.ARGB_8888)
         Canvas(sat).drawBitmap(m, 0f, 0f, Paint().apply {
             colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix().apply { setSaturation(WASH_SATURATION) })
@@ -365,21 +364,7 @@ class BackdropArt(
     }
 
     private fun finish(sw: Bitmap, d: Float): Bitmap {
-        val c = Canvas(sw)
-        c.drawColor(android.graphics.Color.argb((d * 255).toInt(), 0, 0, 0), PorterDuff.Mode.SRC_OVER)
-        // The readability shades live in the picture itself (they fade with it), so the TV's GPU
-        // draws no extra full-screen gradients while the art cross-fades (it is a 4K panel).
-        val w = sw.width.toFloat(); val h = sw.height.toFloat()
-        fun black(a: Float) = android.graphics.Color.argb((a * 255).toInt(), 0, 0, 0)
-        c.drawRect(0f, 0f, w, h, Paint().apply {
-            shader = android.graphics.LinearGradient(
-                0f, 0f, w, 0f, intArrayOf(black(0.72f), black(0.27f), black(0.28f), black(0.55f)),
-                floatArrayOf(0f, 0.55f, 0.75f, 1f), android.graphics.Shader.TileMode.CLAMP,
-            )
-        })
-        c.drawRect(0f, h * 0.45f, w, h, Paint().apply {
-            shader = android.graphics.LinearGradient(0f, h * 0.45f, 0f, h, black(0f), black(0.78f), android.graphics.Shader.TileMode.CLAMP)
-        })
+        if (d > 0f) Canvas(sw).drawColor(android.graphics.Color.argb((d * 255).toInt(), 0, 0, 0), PorterDuff.Mode.SRC_OVER)
         val hw = sw.copy(Bitmap.Config.HARDWARE, false)
         if (hw != null) sw.recycle()
         return hw ?: sw

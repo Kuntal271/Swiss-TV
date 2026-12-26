@@ -207,7 +207,7 @@ fun AppRoot(g: DataGraph, routes: SnapshotStateList<Route>, activity: MainActivi
                 HomeStatus(
                     device, network, isHome || BuildConfig.BUILD_TYPE == "preview", settings.lastInput ?: "Home",
                     if (top == Route.Home) "Hold OK to remove a card or pin an app" else "",
-                    weatherNow?.let { "${it.tempC}° ${it.text}" } ?: "",
+                    weatherNow?.let { "${it.tempC}° and ${it.text.lowercase()}" } ?: "",
                 ),
                 remember {
                     // OK during the undo window after a removal brings the card back instead.

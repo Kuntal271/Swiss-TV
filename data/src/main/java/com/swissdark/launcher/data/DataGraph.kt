@@ -76,7 +76,7 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String, private 
     private val wallpapersLazy = lazy { WallpaperSchedulerImpl(context, scope, settings) }
     val wallpapers by wallpapersLazy
     /** Home's focus backdrop: art for the focused Continue watching card (see BackdropArt). */
-    private val backdropLazy = lazy { BackdropArt(context, tmdb, http, art) { wallpapers.current.value.dim } }
+    private val backdropLazy = lazy { BackdropArt(context, tmdb, http, art) { 0f } }
     val backdropArt by backdropLazy
     /** OTA self-update from GitHub Releases (see Updates). */
     val updates by lazy { Updates(context, http, scope) }
