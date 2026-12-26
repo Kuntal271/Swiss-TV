@@ -30,7 +30,7 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** Hand-wired object graph. Everything is lazy so cold start touches only what Home draws. */
-class DataGraph(val context: Context, private val bakedTmdbKey: String) {
+class DataGraph(val context: Context, private val bakedTmdbKey: String, private val bakedGeminiKey: String = "") {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val settings by lazy { SettingsStore(context, scope) }
@@ -82,7 +82,7 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String) {
     val updates by lazy { Updates(context, http, scope) }
     val search by lazy { SearchEngineImpl(scope, db.dao(), tmdb, apps, settings) }
     val ask by lazy {
-        GeminiAsk(http, { settings.settings.value.geminiKey }, { settings.settings.value.myServices.mapNotNull { Providers.byKey(it)?.name } }, tmdb, search)
+        GeminiAsk(http, { settings.settings.value.geminiKey.ifBlank { bakedGeminiKey } }, { settings.settings.value.myServices.mapNotNull { Providers.byKey(it)?.name } }, tmdb, search)
     }
     val titles by lazy { TitleRepositoryImpl(scope, db.dao(), tmdb, settings) { refresh(RefreshReason.WATCH_NEXT_CHANGED) } }
     val launcher by lazy { AppLauncherImpl(scope, launchAdapter, habits, settings, apps) { refresh(it) }.also { it.watchedOpener = { u -> watched.open(u) } } }

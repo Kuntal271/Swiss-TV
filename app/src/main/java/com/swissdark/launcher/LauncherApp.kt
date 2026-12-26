@@ -17,7 +17,7 @@ class LauncherApp : Application(), Configuration.Provider, SingletonImageLoader.
 
     override fun onCreate() {
         super.onCreate()
-        graph = DataGraph(this, BuildConfig.TMDB_KEY)
+        graph = DataGraph(this, BuildConfig.TMDB_KEY, BuildConfig.GEMINI_KEY)
         DataGraph.instance = graph
         // Off the main thread, in parallel with activity + Compose start-up: the wallpaper map,
         // settings, the Home snapshot, Up next banners, and the image loader with Up next art.

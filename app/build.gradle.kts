@@ -32,6 +32,7 @@ android {
         // Optional: a TMDB v3 key baked in at build time. setup.sh can also push one at runtime.
         manifestPlaceholders["homeCategory"] = "android.intent.category.HOME"
         buildConfigField("String", "TMDB_KEY", "\"${localProps.getProperty("tmdb.key", "")}\"")
+        buildConfigField("String", "GEMINI_KEY", "\"\"")
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
     }
 
@@ -62,6 +63,8 @@ android {
         matchingFallbacks += listOf("release")
         applicationIdSuffix = ".preview"
         versionNameSuffix = "-preview"
+        // From local.properties (gemini.key), in the preview only: releases are public downloads.
+        buildConfigField("String", "GEMINI_KEY", "\"${localProps.getProperty("gemini.key", "")}\"")
         manifestPlaceholders["homeCategory"] = "android.intent.category.DEFAULT"
     }
 
