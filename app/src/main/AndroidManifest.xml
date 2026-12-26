@@ -45,6 +45,11 @@
     <!-- Granted by setup.sh so the Home fallback can turn itself back on after an update. -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
 
+    <!-- OTA self-update: the launcher installs newer builds of itself. Consent granted via
+         setup.sh (appops REQUEST_INSTALL_PACKAGES allow); without this declaration the system
+         installer refuses to act on the session and it hangs in "pending user action". -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".LauncherApp"
         android:allowBackup="false"
@@ -126,6 +131,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- Power off from the D-pad: setup.sh activates this admin ("force lock" only). -->
+        <receiver
+            android:name=".PowerAdmin"
+            android:exported="true"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/power_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+
         <!-- setup.sh pushes the TMDB key and services over ADB. DUMP is held by the shell, not by apps. -->
         <receiver
             android:name=".ConfigReceiver"
@@ -136,6 +152,26 @@
             </intent-filter>
         </receiver>
 
+        <!-- Names the series for a row the catalogs could not resolve. DUMP: adb shell only. -->
+        <receiver
+            android:name=".RenameShowReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.swissdark.launcher.RENAME_SHOW" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Dumps the Continue watching rows to logcat (WatchedDump) for remote debugging. -->
+        <receiver
+            android:name=".WatchedDumpReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.swissdark.launcher.WATCHED_DUMP" />
+            </intent-filter>
+        </receiver>
+
         <!-- Test hook: clears Continue watching as if the TV went to standby. DUMP: adb shell only. -->
         <receiver
             android:name=".DebugScreenOffReceiver"
@@ -143,6 +179,15 @@
             android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="com.swissdark.launcher.DEBUG_SCREEN_OFF" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".DebugSeedReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.swissdark.launcher.DEBUG_SEED" />
             </intent-filter>
         </receiver>
 

@@ -2,6 +2,7 @@ package com.swissdark.launcher.data
 
 import android.content.Context
 import android.provider.Settings
+import com.swissdark.launcher.domain.Cities
 import com.swissdark.launcher.domain.DeviceStatus
 import com.swissdark.launcher.domain.RefreshReason
 import com.swissdark.launcher.platform.tv.BannerArt
@@ -11,6 +12,7 @@ import com.swissdark.launcher.platform.tv.LaunchAdapter
 import com.swissdark.launcher.platform.tv.NetworkAdapter
 import com.swissdark.launcher.platform.tv.PackagesAdapter
 import com.swissdark.launcher.domain.Providers
+import com.swissdark.launcher.platform.tv.PowerAdmin
 import com.swissdark.launcher.platform.tv.TclSettingsAdapter
 import com.swissdark.launcher.platform.tv.UsageAdapter
 import com.swissdark.launcher.platform.tv.VoiceAdapter
@@ -35,7 +37,15 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String) {
     val packages by lazy { PackagesAdapter(context) }
     val launchAdapter by lazy { LaunchAdapter(context, packages) }
     val usage by lazy { UsageAdapter(context) }
+    /** Power off from the D-pad (device admin, activated by setup.sh). */
+    val power by lazy { PowerAdmin(context) }
     val watchNext by lazy { WatchNextAdapter(context) }
+    /** Weather for Home's clock line (open-meteo, no key). Silent when offline. */
+    val weather by lazy {
+        WeatherStore(scope, http, java.io.File(context.filesDir, "weather.json")) {
+            Cities.byKey(settings.settings.value.weatherCity) ?: Cities.all.first()
+        }
+    }
     val homeRole by lazy { HomeRoleAdapter(context) }
     val network by lazy { NetworkAdapter(context) }
     val voice by lazy { VoiceAdapter(context) }
@@ -61,13 +71,15 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String) {
     }
 
     val apps by lazy { AppsRepositoryImpl(packages, settings, scope) }
-    val watched by lazy { WatchedStore(context, scope, tmdb, launchAdapter) { refresh(RefreshReason.WATCH_NEXT_CHANGED) } }
+    val watched by lazy { WatchedStore(context, scope, tmdb, launchAdapter, http) { refresh(RefreshReason.WATCH_NEXT_CHANGED) } }
     val home by lazy { HomeRepositoryImpl(context, scope, settings, apps, habits, usage, watchNext, db.dao(), snapshots, watched) }
     private val wallpapersLazy = lazy { WallpaperSchedulerImpl(context, scope, settings) }
     val wallpapers by wallpapersLazy
     /** Home's focus backdrop: art for the focused Continue watching card (see BackdropArt). */
     private val backdropLazy = lazy { BackdropArt(context, tmdb, http, art) { wallpapers.current.value.dim } }
     val backdropArt by backdropLazy
+    /** OTA self-update from GitHub Releases (see Updates). */
+    val updates by lazy { Updates(context, http, scope) }
     val search by lazy { SearchEngineImpl(scope, db.dao(), tmdb, apps, settings) }
     val ask by lazy {
         GeminiAsk(http, { settings.settings.value.geminiKey }, { settings.settings.value.myServices.mapNotNull { Providers.byKey(it)?.name } }, tmdb, search)
@@ -178,6 +190,45 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String) {
     }
 
     /** Only after the first frame: refreshers, receivers, image cache warm-up. */
+    /**
+     * Continue watching cards that show only the app's banner (and Crunchyroll's): look the show or
+     * episode up once, in the background, and give the card its art.
+     */
+    private fun watchCardArt() {
+        val tried = HashSet<String>()
+        scope.launch {
+            home.snapshot.collect { snap ->
+                for (item in snap.upNext) {
+                    if (!item.key.startsWith("w:") || item.key.endsWith("|" + WatchedStore.APP_GROUP)) continue
+                    // Crunchyroll and episode-named rows (JioHotstar's "S2 E14 …"): the episode's
+                    // own TVmaze still. Other banner-only cards: the show's art.
+                    val episodeStyle = item.service.packageName == WatchedStore.CRUNCHYROLL ||
+                        (item.title == null && item.season != null && item.episode != null)
+                    if (!episodeStyle && !item.artKey.startsWith("banner:")) continue
+                    if (!tried.add(item.key + "|" + item.name)) continue
+                    launch {
+                        val key = item.key.removePrefix("w:")
+                        val art = backdropArt.cardArt(item, episodeStyle)
+                        if (art == null) {
+                            // Nothing confident: forget any art a name-collision once stored.
+                            if (episodeStyle) watched.clearShowArt(key)
+                            return@launch
+                        }
+                        // A resolved show ("VisionQuest" behind "No Strings") renames the row, so
+                        // the card and the hero read the series with its episode, not just the name.
+                        if (!art.showName.isNullOrBlank() && !art.showName.equals(item.name, ignoreCase = true)) {
+                            watched.setShowIdentity(key, art.showName, item.name, art.url, art.season, art.episode)
+                        } else {
+                            watched.setShowArt(key, art.url)
+                            // Already renamed: the numbers may still be missing (Crunchyroll).
+                            if (art.season != null && art.episode != null) watched.setEpisodeNumbers(key, art.season!!, art.episode!!)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun startBackground() {
         network.start()
         watchPower()
@@ -199,17 +250,23 @@ class DataGraph(val context: Context, private val bakedTmdbKey: String) {
             }
         }
         watched.start()      // media sessions → Up next; a no-op until setup.sh enables the listener
+        watchCardArt()
         wallpapers.start()
+        weather.start()
+        updates.maybeAutoCheck()
         refresh(RefreshReason.COLD_START)
         search.rebuildIndex()
         status.checkHome()
         DailyRefreshWorker.schedule(context)
-        // Keep the wallpaper in step with its settings (choice and dim per slot).
+        // Keep the wallpaper in step with its settings (choice and dim per slot),
+        // and fetch the new city's weather the moment the owner picks it.
         scope.launch {
             var last = settings.settings.value.let { it.wallpaperBySlot to it.dimBySlot }
+            var lastCity = settings.settings.value.weatherCity
             settings.settings.collect { s ->
                 val now = s.wallpaperBySlot to s.dimBySlot
                 if (now != last) { last = now; wallpapers.refresh() }
+                if (s.weatherCity != lastCity) { lastCity = s.weatherCity; weather.refreshNow() }
             }
         }
     }

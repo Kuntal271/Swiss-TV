@@ -52,6 +52,10 @@ data class TitleRef(val tmdbId: Int, val type: MediaType, val name: String)
 @Serializable
 enum class ContinueSource { WATCH_NEXT, HISTORY, APP, WATCHED }
 
+/** What another app is playing right now, for Home's small chip. */
+@Immutable
+data class NowPlaying(val packageName: String, val title: String? = null)
+
 @Immutable
 @Serializable
 data class ContinueItem(
@@ -107,7 +111,7 @@ data class Availability(
 
 @Immutable
 @Serializable
-data class Person(val id: Int, val name: String, val role: String, val department: String, val knownFor: Int = 0)
+data class Person(val id: Int, val name: String, val role: String, val department: String, val knownFor: Int = 0, val imageUrl: String? = null)
 
 @Immutable
 @Serializable
@@ -197,6 +201,8 @@ data class LauncherSettings(
     val clearContinueOnOff: Boolean = true,            // empty Continue watching when the TV goes to standby / boots
     val continueClearedAt: Long = 0L,                  // last clear: Watch Next rows engaged before it stay hidden
     val iconPack: String = "",                         // icon pack package; "" = the apps' own logos
+    val textScale: Float = 1f,                          // Comfort text size: 1f, 1.15f or 1.3f (Settings › Home)
+    val weatherCity: String = "mumbai",                 // Weather on Home: key into Cities
     val geminiKey: String = "",                        // Gemini API key for Ask; "" = Ask explains how to add one
 )
 

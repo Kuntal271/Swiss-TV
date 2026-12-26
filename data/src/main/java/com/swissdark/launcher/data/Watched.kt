@@ -18,7 +18,9 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import com.swissdark.launcher.domain.ForegroundWatch
 import com.swissdark.launcher.domain.MediaType
+import com.swissdark.launcher.domain.NowPlaying
 import com.swissdark.launcher.domain.SearchHit
 import com.swissdark.launcher.domain.TitleRef
 import com.swissdark.launcher.platform.tv.LaunchAdapter
@@ -27,6 +29,7 @@ import com.swissdark.launcher.platform.tv.MediaSessionWatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -54,6 +57,12 @@ data class WatchedRow(
     val tmdbType: String? = null,
     val tmdbArt: String? = null,
     val tmdbTried: Boolean = false,
+    /**
+     * What the UI shows (the card and the hero). Null = [show]. [show] stays the SEARCH name:
+     * what the providers are queried with, so a catalog answer can never overwrite the display
+     * unless the match is confident (setShowIdentity).
+     */
+    val displayName: String? = null,
 ) {
     val finished: Boolean get() = durationMs > 0 && positionMs >= durationMs * 0.95
 
@@ -135,19 +144,28 @@ class PlaybackGate {
 interface WatchedDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun put(r: WatchedRow)
     @Query("SELECT * FROM watched WHERE `key` = :key") suspend fun get(key: String): WatchedRow?
+    @Query("SELECT * FROM watched WHERE pkg = :pkg AND `key` != :keep") suspend fun otherTitles(pkg: String, keep: String): List<WatchedRow>
     @Query("SELECT * FROM watched ORDER BY updatedAt DESC LIMIT :n") suspend fun recent(n: Int): List<WatchedRow>
     @Query("DELETE FROM watched WHERE `key` = :key") suspend fun delete(key: String)
     @Query("DELETE FROM watched") suspend fun clear(): Int
     @Query("DELETE FROM watched WHERE `key` NOT IN (SELECT `key` FROM watched ORDER BY updatedAt DESC LIMIT :keep)") suspend fun trim(keep: Int)
 }
 
-@Database(entities = [WatchedRow::class], version = 1, exportSchema = false)
+@Database(entities = [WatchedRow::class], version = 2, exportSchema = false)
 abstract class WatchedDb : RoomDatabase() {
     abstract fun dao(): WatchedDao
 
     companion object {
         fun open(context: Context): WatchedDb =
-            Room.databaseBuilder(context, WatchedDb::class.java, "watched.db").build()
+            Room.databaseBuilder(context, WatchedDb::class.java, "watched.db")
+                .addMigrations(MIGRATION_1_2)
+                .build()
+
+        private val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE watched ADD COLUMN displayName TEXT")
+            }
+        }
     }
 }
 
@@ -161,6 +179,7 @@ class WatchedStore(
     private val scope: CoroutineScope,
     private val tmdb: TmdbClient,
     private val launch: LaunchAdapter,
+    private val http: okhttp3.OkHttpClient? = null,
     private val onChanged: () -> Unit,
 ) {
     private val db by lazy { WatchedDb.open(context) }
@@ -174,11 +193,16 @@ class WatchedStore(
     private val watcher by lazy { MediaSessionWatcher(context, listener) { onSample(it) } }
 
     val status: String get() = if (started) watcher.status else "not started"
+
+    /** What another app is playing right now (Home's chip; null when nothing is). */
+    val nowPlaying: StateFlow<NowPlaying?> get() = watcher.nowPlaying
     @Volatile private var started = false
 
     /** Main thread. Idempotent; false until setup.sh has enabled the notification listener. */
     fun start(): Boolean {
         started = true
+        migrateLegacyTitles()
+        dedupeTwins()
         if (watcher.start()) return true
         // Enabled but not bound (an app update unbinds it until the next boot): ask for a rebind;
         // MediaListenerService.onListenerConnected calls start() again.
@@ -192,6 +216,30 @@ class WatchedStore(
         if (started) watcher.stop()
     }
 
+    /**
+     * Rows written before the episode-name strip carry the whole session title ("S1 E1 No
+     * Strings") as the show. Rewrite them as episode rows ("No Strings" + S/E) so the series
+     * lookup can resolve them (e.g. VisionQuest) and the card reads the series. Idempotent.
+     */
+    private fun migrateLegacyTitles() {
+        scope.launch(writer) {
+            runCatching {
+                for (row in db.dao().recent(60)) {
+                    if (row.episodeTitle != null || row.season == null || row.episode == null) continue
+                    val (s, e, name) = episodeName(row.show) ?: continue
+                    val newKey = row.pkg + "|latest"
+                    val existing = db.dao().get(newKey)
+                    db.dao().delete(row.key); known.remove(row.key)
+                    if (existing == null) {
+                        val next = row.copy(key = newKey, show = name, season = s, episode = e, displayName = name)
+                        db.dao().put(next); known[newKey] = next
+                    }
+                }
+                onChanged()
+            }
+        }
+    }
+
     /** Rows Home last showed (or that were just written): [open] runs on the main thread, no DB. */
     private val known = java.util.concurrent.ConcurrentHashMap<String, WatchedRow>()
 
@@ -199,7 +247,111 @@ class WatchedStore(
         db.dao().recent(n).also { rows -> for (r in rows) known[r.key] = r }
     }
 
+    /** The show's picture found online for row [key] (see BackdropArt.showArtUrl): the card's art from now on. */
+    suspend fun setShowArt(key: String, url: String) = withContext(writer) {
+        val cur = db.dao().get(key) ?: return@withContext
+        if (cur.tmdbArt == url) return@withContext
+        val next = cur.copy(tmdbArt = url)
+        db.dao().put(next); known[key] = next
+        onChanged()
+    }
+
+    /**
+     * The owner names the series for a row the catalogs could not resolve (the adb RENAME_SHOW
+     * hook): display and search names become the series, the replaced name is kept as the
+     * episode's, and TMDB (once it has a key) fills the id and the backdrop.
+     */
+    suspend fun renameShow(key: String, show: String) = withContext(writer) {
+        val cur = db.dao().get(key) ?: return@withContext
+        val episode = cur.show.takeIf { it != show }
+        val next = cur.copy(show = show, displayName = show, episodeTitle = episode ?: cur.episodeTitle, tmdbTried = false)
+        if (next == cur) return@withContext
+        db.dao().put(next); known[key] = next
+        if (tmdb.hasKey) matchTmdb(next)
+        onChanged()
+    }
+
+    /** The catalog confirmed this episode's numbers (the row had none, e.g. Crunchyroll). */
+    suspend fun setEpisodeNumbers(key: String, season: Int, episode: Int) = withContext(writer) {
+        val cur = db.dao().get(key) ?: return@withContext
+        if (cur.season == season && cur.episode == episode) return@withContext
+        val next = cur.copy(season = season, episode = episode, series = true)
+        db.dao().put(next); known[key] = next
+        onChanged()
+    }
+
+    /**
+     * The same episode recorded twice (a resolved row plus a later, differently-titled session's
+     * plain row) collapses: a row that only names the episode the way an identified row's episode
+     * is named is its twin and goes. Rows identified themselves are never merged into each other.
+     */
+    private fun dedupeTwins() {
+        scope.launch(writer) {
+            runCatching {
+                val rows = db.dao().recent(KEEP)
+                for (row in rows) {
+                    val title = row.episodeTitle ?: continue
+                    val name = norm(title)
+                    for (other in rows) {
+                        if (other == row || other.pkg != row.pkg || other.episodeTitle != null) continue
+                        if (norm(other.show) == name) {
+                            db.dao().delete(other.key); known.remove(other.key)
+                        }
+                    }
+                }
+                onChanged()
+            }
+        }
+    }
+
+    /** The stored online art was wrong (a name-collision): forget it, the row's own art returns. */
+    suspend fun clearShowArt(key: String) = withContext(writer) {
+        val cur = db.dao().get(key) ?: return@withContext
+        if (cur.tmdbArt == null) return@withContext
+        val next = cur.copy(tmdbArt = null)
+        db.dao().put(next); known[key] = next
+        onChanged()
+    }
+
+    /**
+     * The show behind an episode-named row was resolved (web search + TVmaze confirmation):
+     * rename the row to the series, remember the episode name, and take the episode's still
+     * as the art. The card then reads "VisionQuest · S1 E1 · No Strings".
+     */
+    suspend fun setShowIdentity(key: String, show: String, episodeTitle: String?, artUrl: String?, season: Int? = null, episode: Int? = null) = withContext(writer) {
+        val cur = db.dao().get(key) ?: return@withContext
+        val next = cur.copy(
+            show = show.ifBlank { cur.show },
+            displayName = show.ifBlank { cur.displayName ?: cur.show },
+            episodeTitle = episodeTitle ?: cur.episodeTitle,
+            tmdbArt = artUrl ?: cur.tmdbArt,
+            season = season ?: cur.season,
+            episode = episode ?: cur.episode,
+        )
+        if (next == cur) return@withContext
+        db.dao().put(next); known[key] = next
+        onChanged()
+    }
+
+    /** Test hook (DEBUG_SEED): three demo cards, or remove them again. Demo keys start with "demo". */
+    suspend fun seedDemo(remove: Boolean) = withContext(writer) {
+        val now = System.currentTimeMillis()
+        val rows = listOf(
+            WatchedRow("$CRUNCHYROLL|demo1", CRUNCHYROLL, "Day of Atonement", null, 2, 4, true, 600_000, 1_420_000,
+                "https://static.tvmaze.com/uploads/images/original_untouched/647/1619129.jpg", null, now, tmdbTried = true),
+            WatchedRow("$YOUTUBE|demo2", YOUTUBE, "Demo video", "Demo channel", null, null, false, 300_000, 900_000,
+                "https://i.ytimg.com/vi/aqz-KE-bpKQ/hq720.jpg", null, now - 1000, tmdbTried = true),
+            WatchedRow("com.sonyliv|demo3", "com.sonyliv", "Demo show", "Episode 3", 1, 3, true, 900_000, 2_400_000,
+                "https://static.tvmaze.com/uploads/images/original_untouched/647/1619129.jpg", null, now - 2000, tmdbTried = true),
+        )
+        for (r in rows) if (remove) { db.dao().delete(r.key); known.remove(r.key) } else { db.dao().put(r); known[r.key] = r }
+        onChanged()
+    }
+
     fun delete(key: String) {
+        // An app-only card the user removed stays away until the app is used again afterwards
+        // (see [noteForeground]); remember when it went.
+        if (key.endsWith(APP_GROUP)) markRemoved(key.substringBefore('|'))
         known.remove(key)
         scope.launch(writer) { db.dao().delete(key) }
     }
@@ -288,7 +440,11 @@ class WatchedStore(
         try { context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { "" }
     }.ifEmpty { pkg }
 
-    private class Parsed(val show: String, val episodeTitle: String?, val season: Int?, val episode: Int?, val series: Boolean) {
+    private class Parsed(
+        val show: String, val episodeTitle: String?, val season: Int?, val episode: Int?, val series: Boolean,
+        /** The show is really an episode name (JioHotstar's "S2 E14 …"): art comes from TVmaze, not TMDB. */
+        val episodeOnly: Boolean = false,
+    ) {
         /** One row per show; apps that only publish the episode name get one row (their latest). */
         var group: String = norm(show)
     }
@@ -307,15 +463,42 @@ class WatchedStore(
                 // Most players put the show in ALBUM (or ARTIST / DISPLAY_SUBTITLE) and the episode in TITLE.
                 val show = listOfNotNull(s.album, s.artist, s.subtitle)
                     .firstOrNull { it != title && !isPlaceholder(it, s.packageName) && seasonEpisode(it) == null }
-                if (show != null) Parsed(show, title, se?.first, se?.second, true)
-                else Parsed(title, null, se?.first, se?.second, se != null)
+                when {
+                    show != null -> Parsed(show, title, se?.first, se?.second, true)
+                    // JioHotstar titles its sessions "S2 E14 Bixby's Back": what follows the numbering
+                    // is the episode name. Like Crunchyroll, one row per app (the latest episode);
+                    // the card's art comes from the TVmaze episode lookup, not TMDB (watchCardArt).
+                    se != null -> episodeName(title)?.let { (season, ep, name) ->
+                        Parsed(name, null, season, ep, true, episodeOnly = true).apply { group = "latest" }
+                    } ?: Parsed(title, null, se.first, se.second, true)
+                    else -> Parsed(title, null, null, null, false)
+                }
             }
         }
     }
 
     private suspend fun record(s: MediaSample, key: String, p: Parsed, art: Bitmap?) {
         val dao = db.dao()
-        val old = dao.get(key)
+        var old = dao.get(key)
+        var key = key
+        // The same episode arrives under different keys as sessions title it differently
+        // ("S1 E1 No Strings" vs a resumed "No Strings"): record into the row that already
+        // carries this episode, so its identity (resolved show, art, numbers) survives.
+        val episodeNamed = p.episodeOnly || s.packageName == CRUNCHYROLL ||
+            (p.episodeTitle == null && p.season != null)
+        if (old == null && episodeNamed) {
+            val name = norm(p.show)
+            val twin = dao.recent(60).firstOrNull { r ->
+                r.pkg == s.packageName && (
+                    (r.episodeTitle != null && norm(r.episodeTitle ?: "") == name) ||
+                        (r.episodeTitle == null && r.season == null && r.episode == null && norm(r.show) == name)
+                    )
+            }
+            if (twin != null) {
+                old = twin; key = twin.key
+                liveKeyByPkg[s.packageName] = key
+            }
+        }
         val sameEpisode = old != null && old.show == p.show && old.episodeTitle == p.episodeTitle && old.episode == p.episode
         // A fresh episode or title starts at the top: nothing watched yet is not worth a card.
         if (s.positionMs < MIN_WATCHED_MS && !sameEpisode) return
@@ -325,10 +508,17 @@ class WatchedStore(
             artKey = if (sameEpisode && old?.art != null) old.art
             else art?.let { saveThumb(key, it) } ?: old?.art?.takeIf { sameEpisode }
         }
+        // A resolved row keeps its identity: the next session sample names the episode again,
+        // but the show/display names were confirmed by the catalog and must not regress.
+        val resolved = old != null && old.episodeTitle != null && p.episodeTitle == null
         val row = WatchedRow(
-            key = key, pkg = s.packageName, show = p.show, episodeTitle = p.episodeTitle,
-            season = p.season ?: old?.season?.takeIf { sameEpisode }, episode = p.episode ?: old?.episode?.takeIf { sameEpisode },
+            key = key, pkg = s.packageName,
+            show = if (resolved) old!!.show else p.show,
+            episodeTitle = if (resolved) old!!.episodeTitle else p.episodeTitle,
+            season = if (resolved) old!!.season else (p.season ?: old?.season?.takeIf { sameEpisode }),
+            episode = if (resolved) old!!.episode else (p.episode ?: old?.episode?.takeIf { sameEpisode }),
             series = p.series || old?.series == true,
+            displayName = if (resolved) old!!.displayName else p.show,
             // Some players report 0 (or rewind) as they stop: keep the last real position.
             positionMs = if (old != null && sameEpisode && (s.positionMs == 0L || (s.ended && s.positionMs < old.positionMs))) old.positionMs else s.positionMs,
             durationMs = if (s.durationMs > 0) s.durationMs else if (sameEpisode) old?.durationMs ?: 0 else 0,
@@ -340,10 +530,91 @@ class WatchedStore(
         dao.put(row)
         known[key] = row
         if (old == null) dao.trim(KEEP)
+        // An episode-only row replaces the legacy rows that named the whole session title
+        // ("S1 E1 No Strings"), so the same show never shows twice.
+        if (p.episodeOnly && old == null) {
+            for (other in dao.otherTitles(s.packageName, key)) {
+                if (seasonEpisode(other.show) != null) {
+                    dao.delete(other.key); known.remove(other.key)
+                }
+            }
+        }
         // While a title plays, Home is out of sight: tell it on pause/stop and on a new title only.
         if (old == null || !sameEpisode || !s.playing) onChanged()
-        if (!row.tmdbTried && s.packageName != YOUTUBE && s.packageName != CRUNCHYROLL && tmdb.hasKey) matchTmdb(row)
+        if (!row.tmdbTried && !p.episodeOnly && s.packageName != YOUTUBE && s.packageName != CRUNCHYROLL && tmdb.hasKey) matchTmdb(row)
+        if (s.packageName == YOUTUBE && youTubeId(row) == null) scope.launch { resolveYouTube(row) }
     }
+
+    // ---- YouTube: its session carries no video id ----
+
+    private val ytPrefs by lazy { context.getSharedPreferences("youtube_ids", Context.MODE_PRIVATE) }
+    private val ytResolving = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** The row's video id: the session's media id when it is one, else the one found by [resolveYouTube]. */
+    private fun youTubeId(row: WatchedRow): String? =
+        row.mediaId?.takeIf { YT_ID.matches(it) } ?: ytPrefs.getString(ytKey(row), null)
+
+    private fun ytKey(row: WatchedRow) = row.key + "|" + norm(row.episodeTitle.orEmpty())
+
+    /**
+     * Finds the video on youtube.com's search page ("<title> <channel>"): the first result whose
+     * title matches. Remembered per row; its thumbnail becomes the card's (sharp, 16:9) art.
+     */
+    private suspend fun resolveYouTube(row: WatchedRow): String? {
+        val client = http ?: return null
+        val k = ytKey(row)
+        ytPrefs.getString(k, null)?.let { return it }
+        if (!ytResolving.add(k)) return null
+        try {
+            val q = java.net.URLEncoder.encode(listOfNotNull(row.show, row.episodeTitle).joinToString(" "), "UTF-8")
+            val req = okhttp3.Request.Builder().url("https://www.youtube.com/results?search_query=$q")
+                .header("User-Agent", DESKTOP_UA).header("Accept-Language", "en").build()
+            val (code, html) = withContext(Dispatchers.IO) { client.fetch(req) }
+            if (code != 200) return null
+            val hit = YouTubeParse.firstMatch(html, row.show) ?: return null
+            ytPrefs.edit().putString(k, hit.id).putString("$k|art", hit.thumb).apply()
+            // Sharper art than the session's small bitmap, for the card and the focus backdrop.
+            withContext(writer) {
+                val cur = db.dao().get(row.key) ?: return@withContext
+                if (cur.tmdbArt != hit.thumb) {
+                    val next = cur.copy(tmdbArt = hit.thumb)
+                    db.dao().put(next); known[row.key] = next
+                    onChanged()
+                }
+            }
+            return hit.id
+        } catch (e: Exception) {
+            Log.w(MediaSessionWatcher.TAG, "youtube lookup failed", e)
+            return null
+        } finally {
+            ytResolving.remove(k)
+        }
+    }
+
+    /**
+     * YouTube: the live session if it is still on this video, else the video itself at the
+     * position reached (youtube.com/watch?v=…&t=…s, which YouTube for TV opens in its player).
+     * The id is looked up when unknown (a second or two); only if that fails, YouTube's search.
+     */
+    private fun openYouTube(row: WatchedRow, key: String): Boolean {
+        if (started && liveKeyByPkg[row.pkg] == key && watcher.isLive(row.pkg)) {
+            val pi = watcher.sessionActivity(row.pkg)
+            if (pi != null && send(pi)) {
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ watcher.play(row.pkg) }, 800)
+                return true
+            }
+        }
+        youTubeId(row)?.let { if (launch.openUri(watchUrl(it, row), row.pkg)) return true }
+        scope.launch(Dispatchers.Main) {
+            val id = kotlinx.coroutines.withTimeoutOrNull(4_000) { resolveYouTube(row) }
+            val ok = id != null && launch.openUri(watchUrl(id, row), row.pkg)
+            if (!ok && !launch.search(row.pkg, listOfNotNull(row.show, row.episodeTitle).joinToString(" "))) launch.launchPackage(row.pkg)
+        }
+        return true
+    }
+
+    private fun watchUrl(id: String, row: WatchedRow) =
+        "https://www.youtube.com/watch?v=$id" + if (row.positionMs > 5_000) "&t=${row.positionMs / 1000}s" else ""
 
     /** Series/film name → TMDB, for real details on the Up next page. Exact name matches only. */
     private suspend fun matchTmdb(row: WatchedRow) {
@@ -393,6 +664,61 @@ class WatchedStore(
         return label.isNotEmpty() && n == norm(label)
     }
 
+    // ---- UsageStats fallback: apps that publish no media session at all (JioHotstar) ----
+
+    private val removedPrefs by lazy { context.getSharedPreferences("watched_removed", Context.MODE_PRIVATE) }
+    private fun removedAt(pkg: String): Long = removedPrefs.getLong(pkg, 0L)
+    private fun markRemoved(pkg: String) { removedPrefs.edit().putLong(pkg, System.currentTimeMillis()).apply() }
+
+    /**
+     * [candidates]: foreground use per (resolved) package since the last Continue watching
+     * clear, polled by HomeRepositoryImpl from UsageStats. An app that never publishes a
+     * session (JioHotstar) never reaches [onUntitled], so [FOREGROUND_WATCH_MS] of foreground
+     * counts as watching it: the app-only row like the gate's, "Watched X ago". A row's real
+     * playback numbers are never overwritten (only its recency moves), a row removed by the
+     * user stays away until foreground time after the removal, and nothing is written while
+     * the screen is off.
+     */
+    fun noteForeground(candidates: Map<String, ForegroundWatch.Use>) {
+        if (!recording || candidates.isEmpty()) return
+        for ((pkg, use) in candidates) {
+            if (use.totalMs < FOREGROUND_WATCH_MS) continue
+            val key = "$pkg|$APP_GROUP"
+            val removed = removedAt(pkg)
+            if (removed > 0 && use.lastEnd <= removed) continue
+            // Steady state (the row is already as new as this use): skip the writer round-trip.
+            val current = known[key]
+            if (current != null && use.lastEnd <= current.updatedAt) continue
+            scope.launch(writer) {
+                try {
+                    if (!launchable(pkg)) return@launch
+                    // Re-checked on the writer: a removal that landed after the poll must win
+                    // over the write, or the card would come back and no later poll removes it.
+                    val removedNow = removedAt(pkg)
+                    if (removedNow > 0 && use.lastEnd <= removedNow) return@launch
+                    val dao = db.dao()
+                    val old = dao.get(key)
+                    if (old != null) {
+                        if (use.lastEnd <= old.updatedAt) return@launch
+                        val next = old.copy(updatedAt = use.lastEnd)
+                        dao.put(next); known[key] = next
+                    } else {
+                        val row = WatchedRow(
+                            key = key, pkg = pkg, show = appLabel(pkg), episodeTitle = null,
+                            season = null, episode = null, series = false,
+                            positionMs = 0, durationMs = 0, art = null, mediaId = null,
+                            updatedAt = use.lastEnd, tmdbTried = true,
+                        )
+                        dao.put(row); known[key] = row; dao.trim(KEEP)
+                    }
+                    onChanged()
+                } catch (e: Exception) {
+                    Log.w(MediaSessionWatcher.TAG, "foreground note failed", e)
+                }
+            }
+        }
+    }
+
     // ---- opening ----
 
     /**
@@ -404,6 +730,7 @@ class WatchedStore(
         val key = uri.removePrefix(PREFIX)
         val row = known[key] ?: return false
         if (row.appOnly) return openApp(row)
+        if (row.pkg == YOUTUBE) return openYouTube(row, key)
         if (liveKeyByPkg[row.pkg] == key) {
             val pi = if (started) watcher.sessionActivity(row.pkg) else null
             if (pi != null && send(pi)) return true
@@ -422,7 +749,8 @@ class WatchedStore(
     private fun openApp(row: WatchedRow): Boolean {
         val live = started && watcher.isLive(row.pkg)
         val pi = if (live) watcher.sessionActivity(row.pkg) else null
-        if (!(pi != null && send(pi)) && !launch.launchPackage(row.pkg)) return false
+        // Not live: open the app it belongs to (the old JioCinema stub → JioHotstar).
+        if (!(pi != null && send(pi)) && !launch.launchPackage(if (live) row.pkg else com.swissdark.launcher.domain.Providers.resolve(row.pkg))) return false
         if (live) android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ watcher.play(row.pkg) }, 800)
         return true
     }
@@ -453,9 +781,12 @@ class WatchedStore(
         /** Row key suffix ("<package>|@app") of an app that played without a title. */
         const val APP_GROUP = "@app"
         private const val KEEP = 60
+        /** Foreground time (UsageStats fallback) that counts as watching an app with no session. */
+        const val FOREGROUND_WATCH_MS = 3 * 60_000L
         private const val MIN_WATCHED_MS = 15_000L
         private const val MIN_DURATION_MS = 90_000L
         private val YT_ID = Regex("[A-Za-z0-9_-]{11}")
+        private const val DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
         private val PLACEHOLDERS = setOf(
             "primevideo", "netflix", "youtube", "crunchyroll", "jiohotstar", "hotstar", "jiocinema",
             "advertisement", "ad", "loading", "live", "unknown",
@@ -475,10 +806,67 @@ class WatchedStore(
             return E_ONLY.find(s)?.let { null to it.groupValues[1].toInt() }
         }
 
+        private val SE_NAME = Regex(
+            "^\\s*S(?:eason)?\\s*(\\d{1,2})\\s*[·:,.\\-]?\\s*E(?:p(?:isode)?)?\\.??\\s*(\\d{1,4})\\s*[·:,.\\-]?\\s*(.+?)\\s*$",
+            RegexOption.IGNORE_CASE,
+        )
+        private val E_NAME = Regex(
+            "^\\s*E(?:p(?:isode)?)?\\.??\\s*(\\d{1,4})\\s*[·:,.\\-]?\\s*(.+?)\\s*$",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * "S2 E14 Bixby's Back" → (2, 14, "Bixby's Back"); "E14 Bixby's Back" → (null, 14, …).
+         * Null when the title does not lead with numbering or the name part is too short to be one.
+         */
+        fun episodeName(title: String): Triple<Int?, Int, String>? {
+            SE_NAME.find(title)?.let { m ->
+                return Triple(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].trim())
+                    .takeIf { it.third.length >= 2 }
+            }
+            E_NAME.find(title)?.let { m ->
+                return Triple(null, m.groupValues[1].toInt(), m.groupValues[2].trim())
+                    .takeIf { it.third.length >= 2 }
+            }
+            return null
+        }
+
         fun ref(row: WatchedRow): TitleRef? {
             val id = row.tmdbId ?: return null
             val type = row.tmdbType?.let { runCatching { MediaType.valueOf(it) }.getOrNull() } ?: return null
             return TitleRef(id, type, row.show)
         }
     }
+}
+
+
+/** youtube.com search-page parsing (pure, unit-tested). */
+object YouTubeParse {
+    data class Hit(val id: String, val title: String, val thumb: String)
+
+    private val RENDERER = Regex(""""videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"""")
+    private val TITLE = Regex(""""title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"""")
+    private val UNI = Regex("""\\u([0-9a-fA-F]{4})""")
+
+    fun results(html: String, max: Int = 8): List<Hit> = RENDERER.findAll(html).take(max).mapNotNull { m ->
+        val seg = html.substring(m.range.last + 1, minOf(html.length, m.range.last + 4_000))
+        val t = TITLE.find(seg)?.groupValues?.get(1) ?: return@mapNotNull null
+        val id = m.groupValues[1]
+        val thumb = if (seg.substringBefore("\"title\"").contains("/hq720.jpg")) "https://i.ytimg.com/vi/$id/hq720.jpg"
+        else "https://i.ytimg.com/vi/$id/mqdefault.jpg"
+        Hit(id, unescape(t), thumb)
+    }.toList()
+
+    /** The first result whose title is [title] (normalised; a session's title may be cut short). */
+    fun firstMatch(html: String, title: String): Hit? {
+        val want = WatchedStore.norm(title)
+        if (want.length < 3) return null
+        return results(html).firstOrNull { h ->
+            val n = WatchedStore.norm(h.title)
+            n == want || (want.length >= 12 && (n.startsWith(want) || want.startsWith(n) && n.length >= 12))
+        }
+    }
+
+    fun unescape(s: String): String = UNI.replace(s) { it.groupValues[1].toInt(16).toChar().toString() }
+        .replace("\\\"", "\"").replace("\\/", "/").replace("\\\\", "\\")
 }

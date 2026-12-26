@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -166,8 +167,22 @@ class FocusScreenState internal constructor(
     /** Any other key (Back, media, Search, Input). Return true if handled. */
     var onOtherKey: (KeyEvent) -> Boolean = { false }
     var onFocusChanged: (Int) -> Unit = {}
-    var ringOffset = 6f
-    var ringStroke = 4f
+    /**
+     * Runs after the graph picked [to] for a press from [from] in [dir]; returns where focus really
+     * goes (e.g. focus memory, or a row the screen wants kept). Returning [from] = no move.
+     */
+    var redirect: (from: Int, to: Int, dir: DpadKey) -> Int = { _, to, _ -> to }
+    /**
+     * Scroll only to row starts: the viewport's top edge always sits EDGE above some scrolling
+     * item's top, so no sliver of a row (art cut, label bright) is ever left at the top.
+     */
+    var snapRows = false
+    /** Scroll back to 0 whenever the focused item is visible there (keeps headings above it whole). */
+    var preferTop = false
+    var ringOffset = 0f
+    var ringStroke = 6f
+    /** Corner radius of the focus ring, px. Rounded, not sharp: the owner's call. */
+    var ringRadius = 20f
     var enabled = true
 
     private var okDownAt = -1L
@@ -198,6 +213,12 @@ class FocusScreenState internal constructor(
         engine.bind(FocusGraph.EMPTY)
         engine.set(keepIndex.coerceIn(0, (newCount - 1).coerceAtLeast(0)))
         for (k in live.indices) live[k].reRegister()
+    }
+
+    private fun rectOf(i: Int): FloatArray? {
+        if (i < 0 || i >= count) return null
+        val o = i * 4
+        return floatArrayOf(rects[o], rects[o + 1], rects[o + 2], rects[o + 3])
     }
 
     internal fun attach(node: FocusItemNode) {
@@ -270,13 +291,32 @@ class FocusScreenState internal constructor(
         val maxScroll = (maxOf(contentBottom.coerceAtMost(Float.MAX_VALUE / 2), itemBottom) + EDGE - viewportBottom).coerceAtLeast(0f)
         val bottom = itemBottom + PEEK
         val s = scrollTarget
-        val y = when {
-            bottom - s > viewportBottom -> (bottom - viewportBottom).coerceAtMost(maxScroll)
+        // Everything fits, or (preferTop) this item shows with no scroll at all: stay at the top,
+        // so labels and titles above the first rows are never sliced.
+        if (contentBottom <= viewportBottom || (preferTop && itemBottom + EDGE <= viewportBottom)) {
+            if (s != 0f) scrollTo(0f, animate, held)
+            return
+        }
+        var y = when {
+            bottom - s > viewportBottom -> if (snapRows) bottom - viewportBottom else (bottom - viewportBottom).coerceAtMost(maxScroll)
             top - s < viewportTop -> (top - viewportTop).coerceAtLeast(0f)
-            s > maxScroll -> maxScroll
+            s > maxScroll && !snapRows -> maxScroll
             else -> return
         }
+        if (snapRows && y > 0f) y = rowStartAtOrAfter(y, i)
         scrollTo(y, animate, held)
+    }
+
+    /** The smallest row-start scroll ≥ [y] that still shows item [i]'s top (no allocation). */
+    private fun rowStartAtOrAfter(y: Float, i: Int): Float {
+        val limit = rects[i * 4 + 1] - EDGE - viewportTop
+        var best = Float.MAX_VALUE
+        for (k in 0 until count) {
+            if (!scrolls[k] || !seen[k]) continue
+            val c = rects[k * 4 + 1] - EDGE - viewportTop
+            if (c >= y - 0.5f && c <= limit + 0.5f && c < best) best = c
+        }
+        return if (best == Float.MAX_VALUE) y else best.coerceAtLeast(0f)
     }
 
     /** The ring's target for item [i]: its rect, grown by the focus scale when the item scales. */
@@ -332,14 +372,21 @@ class FocusScreenState internal constructor(
         progress.floatValue = 0f
         animJob = scope.launch {
             anim.snapTo(0f)
-            anim.animateTo(1f, tween(120, easing = FastOutSlowInEasing)) {
+            anim.animateTo(1f, tween(if (ringScrolls) RING_SCROLL_MS else RING_MS, easing = ScrollEasing)) {
                 val t = value
                 progress.floatValue = t
                 if (ringMoves) {
-                    ringX.floatValue = from[0] + (to[0] - from[0]) * t
-                    ringY.floatValue = from[1] + (to[1] - from[1]) * t
                     ringW.floatValue = from[2] + (to[2] - from[2]) * t
                     ringH.floatValue = from[3] + (to[3] - from[3]) * t
+                    if (ringScrolls) {
+                        // Tiles in a scrolling grid: the ring sits on the new tile at once (growing with
+                        // its scale), never half-way between two rows, however fast the presses come.
+                        ringX.floatValue = to[0] + (to[2] - ringW.floatValue) / 2f
+                        ringY.floatValue = to[1] + (to[3] - ringH.floatValue) / 2f
+                    } else {
+                        ringX.floatValue = from[0] + (to[0] - from[0]) * t
+                        ringY.floatValue = from[1] + (to[1] - from[1]) * t
+                    }
                 }
             }
         }
@@ -369,7 +416,12 @@ class FocusScreenState internal constructor(
         ensureGraph()
         val cur = engine.focused.intValue
         if (engine.onKey(dir, repeat)) {
-            val next = engine.focused.intValue
+            var next = engine.focused.intValue
+            val r = redirect(cur, next, dir)
+            if (r != next) {
+                if (r < 0 || r >= count || r == cur) { engine.set(cur); return }
+                engine.set(r); next = r
+            }
             ensureVisible(next, animate = true, held = repeat)
             // Held keys repeat ~every 50 ms: skip the ring animation so focus never lags.
             placeRing(animate = !repeat)
@@ -418,11 +470,12 @@ class FocusScreenState internal constructor(
         val off = ringOffset + ringStroke / 2f
         var st = stroke
         if (st.width != ringStroke) { st = Stroke(width = ringStroke); stroke = st }
-        scope.drawRect(
+        scope.drawRoundRect(
             color = color,
             topLeft = Offset(ringX.floatValue - off, ringY.floatValue - off - if (ringScrolls) scrollY.floatValue else 0f),
             size = Size(ringW.floatValue + off * 2, ringH.floatValue + off * 2),
             style = st,
+            cornerRadius = CornerRadius(ringRadius, ringRadius),
         )
     }
 
@@ -431,6 +484,8 @@ class FocusScreenState internal constructor(
     private companion object {
         const val EDGE = 24f
         const val PEEK = 120f
+        const val RING_MS = 180
+        const val RING_SCROLL_MS = 120     // items in a scrolling grid: the ring grows with the tile's scale
         const val SCROLL_MS = 320
         const val SCROLL_HELD_MS = 90
         val ScrollEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)

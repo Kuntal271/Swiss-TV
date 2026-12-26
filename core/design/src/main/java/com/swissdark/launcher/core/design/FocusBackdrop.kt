@@ -31,10 +31,10 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-/** 600 ms, like the wallpaper slot cross-fade. */
-const val FOCUS_BACKDROP_MS = 600
+/** Cross-fade of the title art. */
+const val FOCUS_BACKDROP_MS = 300
 /** Focus must rest this long on a card before its art is loaded/shown. */
-const val FOCUS_BACKDROP_DEBOUNCE_MS = 250L
+const val FOCUS_BACKDROP_DEBOUNCE_MS = 90L
 
 /**
  * The wallpaper, with the focused title's art cross-faded over it ([focusedArt] null = wallpaper).
@@ -45,9 +45,20 @@ const val FOCUS_BACKDROP_DEBOUNCE_MS = 250L
  * wherever it was), so quick D-pad moves never pop.
  */
 @Composable
-fun FocusBackdrop(wallpaper: PreparedWallpaper?, focusedArt: State<ImageBitmap?>, modifier: Modifier = Modifier) {
+fun FocusBackdrop(
+    wallpaper: PreparedWallpaper?,
+    focusedArt: State<ImageBitmap?>,
+    modifier: Modifier = Modifier,
+    /** Read [BackdropFade.art] in the draw phase to fade things with the art (the wallpaper caption). */
+    fade: BackdropFade = remember { BackdropFade() },
+    /**
+     * A light bottom shade always on, so small grey labels and the key hints keep their contrast
+     * over a bright wallpaper. The art's own (darker) shade takes over as the art fades in.
+     */
+    baseScrim: Float = 0f,
+) {
     val reduce = LocalReduceMotion.current
-    val layers = remember { FadeLayers() }
+    val layers = fade.layers
     LaunchedEffect(layers) {
         snapshotFlow { focusedArt.value }.distinctUntilChanged().collectLatest { target ->
             if (target === layers.cur.value) return@collectLatest
@@ -60,7 +71,7 @@ fun FocusBackdrop(wallpaper: PreparedWallpaper?, focusedArt: State<ImageBitmap?>
             }
             layers.cur.value = target
             layers.t.snapTo(0f)
-            layers.t.animateTo(1f, if (reduce) snap() else tween(FOCUS_BACKDROP_MS, 0, Motion.StandardEasing))
+            layers.t.animateTo(1f, if (reduce) snap() else tween(FOCUS_BACKDROP_MS, 0, Motion.EnterEasing))
             layers.prev.value = null
         }
     }
@@ -71,29 +82,27 @@ fun FocusBackdrop(wallpaper: PreparedWallpaper?, focusedArt: State<ImageBitmap?>
                 val dst = IntSize(size.width.toInt(), size.height.toInt())
                 val t = layers.t.value
                 layers.prev.value?.let { b ->
-                    val a = layers.prevFrom * (1f - t)
+                    // Stays fully opaque under the incoming art: fading both would let the wallpaper
+                    // bleed through half-way (the haze); the new art simply dissolves in over the old.
+                    val a = if (layers.cur.value != null) layers.prevFrom else layers.prevFrom * (1f - t)
                     if (a > 0f) drawImage(b, IntOffset.Zero, IntSize(b.width, b.height), IntOffset.Zero, dst, alpha = a, filterQuality = FilterQuality.Low)
                 }
                 layers.cur.value?.let { b ->
                     if (t > 0f) drawImage(b, IntOffset.Zero, IntSize(b.width, b.height), IntOffset.Zero, dst, alpha = t, filterQuality = FilterQuality.Low)
                 }
-                // Title art is brighter than our wallpapers: shade the left (clock, hero) and the
-                // bottom (rows, key hints) so text stays readable, fading with the art itself.
-                val art = if (layers.cur.value != null) t else layers.prevFrom * (1f - t)
-                if (art > 0f) {
-                    drawRect(
-                        androidx.compose.ui.graphics.Brush.horizontalGradient(
-                            0f to Color.Black.copy(alpha = 0.72f * art),
-                            0.55f to Color.Black.copy(alpha = 0.25f * art),
-                            1f to Color.Transparent,
-                        ),
-                    )
+                // The art carries its own shades (baked in by BackdropArt); only the wallpaper's
+                // light bottom shade is drawn here, fading out as the art comes in.
+                val bottom = baseScrim * (1f - layers.art())
+                if (bottom > 0f) {
+                    val top = size.height * 0.45f
                     drawRect(
                         androidx.compose.ui.graphics.Brush.verticalGradient(
-                            0.45f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.78f * art),
-                            startY = 0f, endY = size.height,
+                            0f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = bottom),
+                            startY = top, endY = size.height,
                         ),
+                        topLeft = androidx.compose.ui.geometry.Offset(0f, top),
+                        size = androidx.compose.ui.geometry.Size(size.width, size.height - top),
                     )
                 }
             },
@@ -101,18 +110,27 @@ fun FocusBackdrop(wallpaper: PreparedWallpaper?, focusedArt: State<ImageBitmap?>
     }
 }
 
-private class FadeLayers {
+/** The backdrop's fade, hoisted so other parts can fade with the art. */
+@androidx.compose.runtime.Stable
+class BackdropFade {
+    internal val layers = FadeLayers()
+    /** 0 = wallpaper only … 1 = title art fully shown. Snapshot state: read it in the draw phase. */
+    fun art(): Float = layers.art()
+}
+
+internal class FadeLayers {
     val prev: MutableState<ImageBitmap?> = mutableStateOf(null)
     val cur: MutableState<ImageBitmap?> = mutableStateOf(null)
     var prevFrom = 0f
     val t = Animatable(1f)
     fun prevAlphaNow(): Float = if (prev.value == null) 0f else prevFrom * (1f - t.value)
+    fun art(): Float = if (cur.value != null) t.value else prevFrom * (1f - t.value)
 }
 
 /**
  * Art for the focused item of [items] (focus index in [focused]; indices ≥ items.size are not
  * items, e.g. app tiles and links → null). Debounced by [FOCUS_BACKDROP_DEBOUNCE_MS]; loads run
- * through [load] (suspending, off main, cached by the provider). The first item is prefetched.
+ * through [load] (suspending, off main, cached by the provider). The first few items are prefetched.
  */
 @Composable
 fun <T> rememberFocusedArt(focused: IntState, items: List<T>, load: (suspend (T) -> Bitmap?)?): State<ImageBitmap?> {
@@ -120,9 +138,9 @@ fun <T> rememberFocusedArt(focused: IntState, items: List<T>, load: (suspend (T)
     val last = remember { arrayOfNulls<Bitmap>(1) }
     val loader by rememberUpdatedState(load)
     val list by rememberUpdatedState(items)
-    LaunchedEffect(items.firstOrNull()) {
-        val first = items.firstOrNull() ?: return@LaunchedEffect
-        launch { runCatching { loader?.invoke(first) } }
+    // Every card's art is prepared up front (a few at most), so moving focus only swaps pictures.
+    LaunchedEffect(items) {
+        for (it in items.take(4)) runCatching { loader?.invoke(it) }
     }
     LaunchedEffect(Unit) {
         snapshotFlow { focused.intValue to list }.distinctUntilChanged().collectLatest { (i, l) ->

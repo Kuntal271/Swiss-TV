@@ -59,7 +59,7 @@ class BackdropArt(
 ) {
     private val io = Dispatchers.IO.limitedParallelism(1)
     private val prefs = context.getSharedPreferences("backdrops2", Context.MODE_PRIVATE)  // v2: misses from before web lookup are retried
-    private val cache = LruCache<String, PreparedBackdrop>(3)
+    private val cache = LruCache<String, PreparedBackdrop>(4)
     private val lock = Mutex()
 
     /** Prepared backdrop for [item], or null when nothing usable exists. Never throws. */
@@ -87,9 +87,68 @@ class BackdropArt(
 
     fun trim() = cache.evictAll()
 
+    /**
+     * The picture of the episode itself (TVmaze's episode still) for a card whose app publishes only
+     * the episode name (Crunchyroll). Finds the show the same way the backdrop does. Never throws.
+     */
+    suspend fun showArtUrl(item: ContinueItem): String? = try {
+        resolveUrl(item)?.first
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    data class EpisodeArt(val url: String, val showName: String, val season: Int? = null, val number: Int? = null)
+
+    /** The episode's own still plus the SHOW it belongs to (the row is renamed with it). */
+    suspend fun episodeResolve(item: ContinueItem): EpisodeArt? = try {
+        resolveUrl(item)                                   // finds and remembers the show
+        val id = prefs.getInt("s2:" + item.key, -1).takeIf { it > 0 }
+        val show = id?.let { sources.tvmaze.show(it) }
+        // After a rename the display name is the SHOW; the episode's own name lives in the subtitle.
+        val epName = item.subtitle?.trim()?.takeIf { it.isNotEmpty() } ?: item.name
+        BackdropMatch.episodeImage(show, epName, item.season, item.episode)?.let { (url, season, number) ->
+            EpisodeArt(url, show?.str("name").orEmpty(), season, number)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /** IMDb's public suggestions (keyless), the last art fallback. Exact matches only. Never throws. */
+    suspend fun imdbArtUrl(item: ContinueItem, seriesOnly: Boolean = false): String? = try {
+        ImdbSuggest(http).artUrl(item.name, seriesOnly)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    data class CardArt(val url: String, val showName: String? = null, val season: Int? = null, val episode: Int? = null)
+
+    /**
+     * The whole card-art chain in one call. Episode-named rows ("S2 E14 Bixby's Back" → the
+     * episode's TVmaze still plus the show's name) first; then the stripped name as a possible
+     * SHOW name (JioHotstar titles episodes "S1 E1 <Show>"); then IMDb's exact-match poster,
+     * series-only for episodes (an episode name that equals some film's title is a wrong
+     * poster, not art).
+     */
+    suspend fun cardArt(item: ContinueItem, episodeStyle: Boolean): CardArt? {
+        if (episodeStyle) {
+            episodeResolve(item)?.let { return CardArt(it.url, it.showName, it.season, it.number) }
+            showArtUrl(item)?.let { return CardArt(it) }
+            imdbArtUrl(item, seriesOnly = true)?.let { return CardArt(it) }
+            return null
+        }
+        return showArtUrl(item)?.let { CardArt(it) } ?: imdbArtUrl(item)?.let { CardArt(it) }
+    }
+
     private fun dimLevel(): Float = maxOf(dim(), MIN_DIM)
 
-    private fun cacheKey(item: ContinueItem, d: Float) = item.key + "|" + BackdropMatch.norm(item.name) + "|" + item.artKey + "|" + d
+    private fun cacheKey(item: ContinueItem, d: Float) =
+        item.key + "|" + BackdropMatch.norm(item.name) + "|" + BackdropMatch.norm(item.subtitle.orEmpty()) + "|" + item.artKey + "|" + d
 
     private suspend fun prepare(item: ContinueItem, ck: String, d: Float): PreparedBackdrop? {
         val resolved = resolveUrl(item)
@@ -99,8 +158,10 @@ class BackdropArt(
             val bmp = bytes?.let { withContext(io) { render(ImageDecoder.createSource(ByteBuffer.wrap(it)), kind, d) } }
             if (bmp != null) return PreparedBackdrop(ck, bmp, kind)
         }
-        // Fallback: the card's own image as a colour wash.
+        // Fallback: the card's own image. Sharp when it is a real 16:9 picture (a YouTube
+        // thumbnail, a still), a colour wash only for small or logo art.
         val cardBytes = item.artKey.takeIf { it.startsWith("http") }?.let { runCatching { fetchBytes(it) }.getOrNull() }
+        withContext(io) { sharpFromCard(item, cardBytes, d) }?.let { return PreparedBackdrop(ck, it, PreparedBackdrop.Kind.BACKGROUND) }
         val wash = withContext(io) { washFromCard(item, cardBytes, d) } ?: return null
         return PreparedBackdrop(ck, wash, PreparedBackdrop.Kind.WASH)
     }
@@ -109,7 +170,10 @@ class BackdropArt(
 
     private suspend fun resolveUrl(item: ContinueItem): Pair<String, PreparedBackdrop.Kind>? {
         if (!BackdropMatch.lookupWorthy(item)) return null
-        val pk = "u:" + item.key + "|" + BackdropMatch.norm(item.name)
+        // u2: bumped once to invalidate lookups made before the episode-name split. The episode
+        // name (the subtitle) is part of the key: a rename that fills it in starts a fresh lookup
+        // instead of hitting the poster cached under the show's name.
+        val pk = "u2:" + item.key + "|" + BackdropMatch.norm(item.name) + "|" + BackdropMatch.norm(item.subtitle.orEmpty())
         prefs.getString(pk, null)?.let { v ->
             val (stamp, rest) = v.split('\u001F', limit = 2).let { (it[0].toLongOrNull() ?: 0L) to it.getOrElse(1) { "" } }
             if (rest.isNotEmpty()) {
@@ -138,7 +202,11 @@ class BackdropArt(
         }
         val name = item.name.trim()
         val pkg = item.service.packageName
-        val episodeOnly = pkg == CRUNCHYROLL
+        // The name is an EPISODE name, not a show name, when the row has numbering and no
+        // resolved title: a show-by-name search would return unrelated shows that happen to
+        // share the episode's name ("No Strings", ITV/BBC).
+        val episodeOnly = pkg == CRUNCHYROLL ||
+            (item.season != null && item.episode != null && item.title == null)
         // 2. By series / title name: exact normalised match on TVmaze, then OMDb.
         if (!episodeOnly) {
             val hits = sources.tvmaze.searchShows(name).map { it.second }
@@ -157,9 +225,10 @@ class BackdropArt(
         }
         // 3. Episode name only (Crunchyroll, or a series name that matched nothing): find the show
         // among candidates we can derive and accept it only when exactly one has that episode.
-        val ep = if (episodeOnly) name else item.subtitle ?: return null
+        val ep = if (episodeOnly) item.subtitle?.trim()?.takeIf { it.isNotEmpty() } ?: name else item.subtitle ?: return null
         val candidates = LinkedHashSet<Int>()
-        prefs.getInt("s:" + item.key, -1).takeIf { it > 0 }?.let { candidates += it }
+        // s2: bumped once — remembered show ids from the show-by-name era may be wrong shows.
+        prefs.getInt("s2:" + item.key, -1).takeIf { it > 0 }?.let { candidates += it }
         if (sources.omdb.hasKey) {
             val res = runCatching { sources.omdb.searchEpisodes(ep) }.getOrNull()
             for (imdbEp in BackdropMatch.omdbEpisodeIds(res, ep).take(4)) {
@@ -197,7 +266,7 @@ class BackdropArt(
     }
 
     private fun rememberShow(item: ContinueItem, id: Int?) {
-        if (id != null) prefs.edit().putInt("s:" + item.key, id).apply()
+        if (id != null) prefs.edit().putInt("s2:" + item.key, id).apply()
     }
 
     // ---------- decoding ----------
@@ -209,6 +278,28 @@ class BackdropArt(
             PreparedBackdrop.Kind.BACKGROUND -> finish(sw, d)
             else -> wash(sw, d, if (kind == PreparedBackdrop.Kind.POSTER) 3 else 6)
         }
+    }
+
+    /** The card's own image as a sharp backdrop, when it is at least 480 px wide and about 16:9. */
+    private fun sharpFromCard(item: ContinueItem, httpBytes: ByteArray?, d: Float): Bitmap? {
+        val a = item.artKey
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val path = when {
+            a.startsWith("file:") -> Uri.parse(a).path
+            a.startsWith("/") -> a
+            else -> null
+        }
+        when {
+            httpBytes != null -> android.graphics.BitmapFactory.decodeByteArray(httpBytes, 0, httpBytes.size, opts)
+            path != null -> android.graphics.BitmapFactory.decodeFile(path, opts)
+            else -> return null
+        }
+        val w = opts.outWidth; val h = opts.outHeight
+        if (!BackdropMatch.sharpWorthy(w, h)) return null
+        val src = if (httpBytes != null) ImageDecoder.createSource(ByteBuffer.wrap(httpBytes)) else ImageDecoder.createSource(File(path!!))
+        val big = w >= 1280
+        val sw = decodeCover(src, if (big) FULL_W else SMALL_W, if (big) FULL_H else SMALL_H) ?: return null
+        return finish(sw, d)
     }
 
     private fun washFromCard(item: ContinueItem, httpBytes: ByteArray?, d: Float): Bitmap? {
@@ -262,11 +353,33 @@ class BackdropArt(
         tiny.setPixels(px, 0, WASH_W, 0, 0, WASH_W, WASH_H)
         val up = Bitmap.createScaledBitmap(tiny, SMALL_W, SMALL_H, true)
         if (up !== tiny) tiny.recycle()
-        return finish(if (up.isMutable) up else up.copy(Bitmap.Config.ARGB_8888, true).also { up.recycle() }, d)
+        val m = if (up.isMutable) up else up.copy(Bitmap.Config.ARGB_8888, true).also { up.recycle() }
+        // Blurring greys colours out: give the saturation back, and darken less than a photo
+        // (FocusBackdrop's scrims keep the text readable): a wash, not mud.
+        val sat = Bitmap.createBitmap(m.width, m.height, Bitmap.Config.ARGB_8888)
+        Canvas(sat).drawBitmap(m, 0f, 0f, Paint().apply {
+            colorFilter = android.graphics.ColorMatrixColorFilter(android.graphics.ColorMatrix().apply { setSaturation(WASH_SATURATION) })
+        })
+        m.recycle()
+        return finish(sat, d * WASH_DIM)
     }
 
     private fun finish(sw: Bitmap, d: Float): Bitmap {
-        Canvas(sw).drawColor(android.graphics.Color.argb((d * 255).toInt(), 0, 0, 0), PorterDuff.Mode.SRC_OVER)
+        val c = Canvas(sw)
+        c.drawColor(android.graphics.Color.argb((d * 255).toInt(), 0, 0, 0), PorterDuff.Mode.SRC_OVER)
+        // The readability shades live in the picture itself (they fade with it), so the TV's GPU
+        // draws no extra full-screen gradients while the art cross-fades (it is a 4K panel).
+        val w = sw.width.toFloat(); val h = sw.height.toFloat()
+        fun black(a: Float) = android.graphics.Color.argb((a * 255).toInt(), 0, 0, 0)
+        c.drawRect(0f, 0f, w, h, Paint().apply {
+            shader = android.graphics.LinearGradient(
+                0f, 0f, w, 0f, intArrayOf(black(0.72f), black(0.27f), black(0.28f), black(0.55f)),
+                floatArrayOf(0f, 0.55f, 0.75f, 1f), android.graphics.Shader.TileMode.CLAMP,
+            )
+        })
+        c.drawRect(0f, h * 0.45f, w, h, Paint().apply {
+            shader = android.graphics.LinearGradient(0f, h * 0.45f, 0f, h, black(0f), black(0.78f), android.graphics.Shader.TileMode.CLAMP)
+        })
         val hw = sw.copy(Bitmap.Config.HARDWARE, false)
         if (hw != null) sw.recycle()
         return hw ?: sw
@@ -306,6 +419,8 @@ class BackdropArt(
         private const val WASH_W = 192
         private const val WASH_H = 108
         private const val MIN_DIM = 0.62f
+        private const val WASH_DIM = 0.7f
+        private const val WASH_SATURATION = 1.35f
         private const val MISS_TTL_MS = 24 * 60 * 60_000L
     }
 }
@@ -319,7 +434,8 @@ object BackdropMatch {
     /** App-only cards (Netflix, Prime… with no title) have nothing to look up. */
     fun lookupWorthy(item: ContinueItem): Boolean {
         if (item.source == ContinueSource.APP) return false
-        if (item.key.endsWith("|@app")) return false
+        // Untitled app playback, unless it was named after a title opened just before ("Panchayat · Prime Video").
+        if (item.key.endsWith("|@app") && item.title == null) return false
         if (item.title == null && item.intentUri == null && item.source != ContinueSource.WATCHED) return false
         if (item.service.packageName == YOUTUBE) return false    // videos, not shows
         return norm(item.name).length >= 2
@@ -360,6 +476,22 @@ object BackdropMatch {
             }
         }
         return hits.singleOrNull()
+    }
+
+    /**
+     * The still of the episode called [name] (and numbered like it, when known) in [show]'s
+     * episode list, with the episode's real season/number — null when the row has none
+     * (Crunchyroll): the catalog is where the numbers come from.
+     */
+    fun episodeImage(show: JsonObject?, name: String, season: Int?, episode: Int?): Triple<String, Int?, Int?>? {
+        val q = norm(name)
+        val eps = show?.obj("_embedded")?.arr("episodes").orEmpty().mapNotNull { it as? JsonObject }
+        val e = eps.firstOrNull {
+            norm(it.str("name").orEmpty()) == q && (episode == null || it.int("number") == episode) && (season == null || it.int("season") == season)
+        } ?: return null
+        val img = e.obj("image")
+        val url = img?.str("original") ?: img?.str("medium") ?: return null
+        return Triple(url, e.int("season"), e.int("number"))
     }
 
     /** Background image (main first), else the show's poster. */
@@ -405,6 +537,9 @@ object BackdropMatch {
             .filter { norm(it.str("Title").orEmpty()) == q }
             .mapNotNull { it.str("imdbID") }
     }
+
+    /** A picture worth showing sharp full-screen: ≥ 480 px wide and roughly 16:9 (not a logo, not a poster). */
+    fun sharpWorthy(w: Int, h: Int): Boolean = w >= 480 && h > 0 && (w.toFloat() / h) in 1.55f..1.95f
 
     /** One horizontal + vertical box-blur pass, in place, ARGB. */
     fun boxBlur(px: IntArray, w: Int, h: Int, r: Int) {

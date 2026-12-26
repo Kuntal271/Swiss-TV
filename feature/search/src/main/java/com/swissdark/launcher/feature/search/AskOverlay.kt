@@ -1,6 +1,8 @@
 package com.swissdark.launcher.feature.search
 
+import android.content.Context
 import android.view.KeyEvent
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
@@ -25,20 +28,24 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.swissdark.launcher.core.design.Chip
 import com.swissdark.launcher.core.design.Label
 import com.swissdark.launcher.core.design.LocalScreenProgress
+import com.swissdark.launcher.core.design.LocalTypeScale
 import com.swissdark.launcher.core.design.Motion
 import com.swissdark.launcher.core.design.NavChip
 import com.swissdark.launcher.core.design.PosterCard
@@ -62,6 +69,7 @@ import com.swissdark.launcher.domain.SearchHit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -145,6 +153,7 @@ private val SheetHeight = 744.dp
 @Composable
 fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: Boolean) {
     var listening by remember { mutableStateOf(false) }
+    var unheard by remember { mutableStateOf(false) }
     val fieldFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -160,11 +169,70 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
     // Index layout: 0 = field, 1 = mic, then title cards, then chips.
     val focus = rememberFocusScreen(2 + titles.size + chips.size, initial = if (titles.isNotEmpty()) 2 else if (state.ready) 1 else 0, active = active)
 
+    // ---- The field, as in Search: Compose focus only while D-pad focus is on it, the keyboard
+    // only after OK. SearchInput.editing is what lets navigation keys reach the keyboard at all.
+    var editing by SearchInput.editingState
+    val fieldOn = remember(focus) { focus.isFocused(0) }
+    val onField = active && fieldOn.value
+    val view = LocalView.current
+    fun hideIme() {
+        keyboard?.hide()
+        (view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(view.windowToken, 0)
+    }
+    LaunchedEffect(onField) {
+        if (onField) {
+            try { fieldFocus.requestFocus() } catch (_: IllegalStateException) {}
+            repeat(3) {
+                withFrameNanos { }
+                if (!editing) hideIme()
+            }
+            delay(120)
+            if (!editing) hideIme()
+        } else {
+            editing = false
+            focusManager.clearFocus(force = true)
+            hideIme()
+        }
+    }
+    // The TV's keyboard comes back for a moment after it is closed: keep hiding briefly.
+    var imeSettle by remember { mutableStateOf(0) }
+    LaunchedEffect(imeSettle) {
+        if (imeSettle == 0) return@LaunchedEffect
+        for (wait in longArrayOf(0, 16, 16, 150, 350)) {
+            delay(wait)
+            if (!editing) hideIme()
+        }
+    }
+    DisposableEffect(Unit) {
+        SearchInput.onImeClosed = { hideIme(); imeSettle++ }
+        onDispose {
+            SearchInput.onImeClosed = null
+            SearchInput.editing = false
+            focusManager.clearFocus(force = true)
+            hideIme()
+        }
+    }
+    fun submitted() {
+        editing = false
+        focusManager.clearFocus(force = true)
+        hideIme()
+        imeSettle++
+        val typed = state.question.trim()
+        if (state.ready) state.ask(typed)
+        else if (typed.isNotEmpty()) { actions.saveKey(typed); state.keySaved(state.refused) }
+    }
+
     fun startVoice() {
         if (!state.ready) return
         state.cancel()
-        listening = true
-        actions.listen({ state.question = it }, { state.ask(it) }, { listening = false })
+        listening = true; unheard = false
+        var heard = false
+        actions.listen(
+            { if (it.isNotBlank()) { heard = true; state.question = it } },
+            { if (it.isNotBlank()) { heard = true; state.ask(it) } },
+            { listening = false; unheard = !heard },
+        )
     }
     fun stopVoice() {
         actions.stopListening(); listening = false
@@ -183,7 +251,9 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
         when {
             i == 0 -> {
                 if (listening) stopVoice()
-                fieldFocus.requestFocus(); keyboard?.show()
+                editing = true
+                try { fieldFocus.requestFocus() } catch (_: IllegalStateException) {}
+                keyboard?.show()
             }
             i == 1 -> if (listening) stopVoice() else startVoice()
             i - 2 < titles.size -> turn?.let { actions.openTitle(titles[i - 2], "Gemini · “${it.question}”") }
@@ -211,6 +281,8 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
         }
     }
 
+    // Comfort text size (Settings › Home): fewer lines and shorter posters, so nothing meets the chips.
+    val large = LocalTypeScale.current > 1.2f
     val progress = LocalScreenProgress.current
     val slide = with(LocalDensity.current) { SheetHeight.toPx() }
     Box(Modifier.fillMaxSize()) {
@@ -230,6 +302,7 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
                             when {
                                 listening -> "Listening"
                                 state.busy -> "Thinking"
+                                unheard -> "Didn’t catch that"
                                 turn != null -> "AI answer · may be wrong"
                                 else -> ""
                             },
@@ -242,18 +315,13 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
                         Box(Modifier.weight(1f).focusItem(focus, 0, FocusStyle.RING)) {
                             BasicTextField(
                                 value = state.question,
-                                onValueChange = { state.question = it },
-                                modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus),
+                                onValueChange = { if (onField) state.question = it },
+                                modifier = Modifier.fillMaxWidth().focusProperties { canFocus = onField }.focusRequester(fieldFocus),
                                 singleLine = true,
                                 textStyle = SwissType.Row44,
                                 cursorBrush = SolidColor(Swiss.Focus),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = {
-                                    keyboard?.hide(); focusManager.clearFocus()
-                                    val typed = state.question.trim()
-                                    if (state.ready) state.ask(typed)
-                                    else if (typed.isNotEmpty()) { actions.saveKey(typed); state.keySaved(state.refused) }
-                                }),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, showKeyboardOnFocus = false),
+                                keyboardActions = KeyboardActions(onSearch = { submitted() }, onDone = { submitted() }, onGo = { submitted() }),
                             )
                             if (state.question.isEmpty()) T(if (!state.ready) "Gemini key…" else if (listening) "Say something…" else "Say or type a question…", SwissType.Row44, color = Swiss.Muted, maxLines = 1)
                         }
@@ -277,7 +345,7 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
                                 state.busy -> T("Looking into it…", SwissType.Body)
                                 state.error != null -> T(state.error.orEmpty(), SwissType.Body26)
                                 turn != null -> {
-                                    T(turn.answer.text, SwissType.Body26, maxLines = 9)
+                                    T(turn.answer.text, SwissType.Body26, maxLines = if (large) 8 else 9)
                                     if (turn.answer.sources.isNotEmpty()) T("Web: " + turn.answer.sources.joinToString(" · "), SwissType.Meta, maxLines = 1)
                                 }
                                 else -> T("Ask what to watch, who is in something, or anything else.", SwissType.Body)
@@ -287,14 +355,14 @@ fun AskOverlay(state: AskState, tmdbMode: Boolean, actions: AskActions, active: 
                             for ((k, t) in titles.withIndex()) {
                                 val (line, mine) = t.serviceLine(tmdbMode)
                                 PosterCard(
-                                    focus, 2 + k, t.posterUrl, 250.dp, t.ref.name, t.meta, Modifier.weight(1f),
+                                    focus, 2 + k, t.posterUrl, if (large) 220.dp else 250.dp, t.ref.name, t.meta, Modifier.weight(1f),
                                     gap = 10.dp, decodeW = 228, decodeH = 342,
-                                ) { ServiceDot(line, mine) }
+                                ) { if (line.isNotEmpty()) ServiceDot(line, mine) }
                             }
                             repeat(4 - titles.size) { Box(Modifier.weight(1f)) }
                         }
                     }
-                    Row(Modifier.height(60.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Row(Modifier.heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         for ((k, c) in chips.withIndex()) Chip(focus, 2 + titles.size + k, c)
                     }
                 }

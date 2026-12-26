@@ -91,11 +91,14 @@ fun Modifier.leftRule(width: Dp = 2.dp, color: Color = Swiss.Rule) = drawBehind 
 
 @Composable
 fun T(text: String, style: TextStyle, modifier: Modifier = Modifier, color: Color = Color.Unspecified, maxLines: Int = Int.MAX_VALUE, align: TextAlign? = null) {
+    val scale = LocalTypeScale.current
+    // At the default scale (the common case) a no-op: no allocation, no remember slot.
+    val scaled = if (scale == 1f) style else style.atTypeScale(scale)
     BasicText(
         text,
         modifier,
-        style = if (align != null) style.copy(textAlign = align) else style,
-        color = { if (color == Color.Unspecified) style.color else color },
+        style = if (align != null) scaled.copy(textAlign = align) else scaled,
+        color = { if (color == Color.Unspecified) scaled.color else color },
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
     )
@@ -104,7 +107,9 @@ fun T(text: String, style: TextStyle, modifier: Modifier = Modifier, color: Colo
 /** Text whose colour is read in the draw phase only: a change re-draws, never recomposes or measures. */
 @Composable
 fun TDraw(text: String, style: TextStyle, color: ColorProducer, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
-    BasicText(text, modifier, style = style, color = color, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+    val scale = LocalTypeScale.current
+    val scaled = if (scale == 1f) style else style.atTypeScale(scale)
+    BasicText(text, modifier, style = scaled, color = color, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 /** Label 22 caps. */
@@ -333,6 +338,8 @@ fun AppTileArt(component: String, glyph: String, modifier: Modifier = Modifier) 
                 img, null,
                 modifier.background(Swiss.Placeholder).graphicsLayer { alpha = if (cached) 1f else fade.value },
                 contentScale = ContentScale.Crop,
+                // Crop from the TOP: posters shown in 16:9 boxes otherwise lose the head.
+                alignment = Alignment.TopCenter,
             )
         }
         missing -> AppGlyphArt(glyph, modifier)
@@ -388,7 +395,7 @@ fun Art(key: String?, width: Int, height: Int, modifier: Modifier = Modifier) {
             val art = LocalAppArt.current
             val pkg = key.removePrefix("banner:")
             val bmp = remember(pkg, width, height) { art?.banner(pkg, width, height)?.asImageBitmap() }
-            if (bmp != null) Image(bmp, null, modifier.background(Swiss.Placeholder), contentScale = ContentScale.Crop)
+            if (bmp != null) Image(bmp, null, modifier.background(Swiss.Placeholder), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
             else AppGlyphArt(LocalAppGlyph.current(pkg), modifier)
         }
         else -> {
@@ -398,7 +405,7 @@ fun Art(key: String?, width: Int, height: Int, modifier: Modifier = Modifier) {
                 // Network art fades in when it arrives; memory-cache hits draw at once (Coil skips the fade).
                 ImageRequest.Builder(ctx).data(key).size(width, height).crossfade(if (reduce) 0 else Motion.MEDIUM).build()
             }
-            AsyncImage(req, null, modifier.background(Swiss.Placeholder), contentScale = ContentScale.Crop)
+            AsyncImage(req, null, modifier.background(Swiss.Placeholder), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
         }
     }
 }
@@ -416,7 +423,7 @@ fun PosterCard(
     progress: Float? = null,
     titleStyle: TextStyle = SwissType.Card,
     metaStyle: TextStyle = SwissType.Meta,
-    gap: Dp = 12.dp,
+    gap: Dp = 16.dp,
     decodeW: Int = 480,
     decodeH: Int = 270,
     scrolling: Boolean = false,
@@ -535,15 +542,15 @@ private fun tintOf(c: Color): ColorFilter = when (c) {
  * focused = solid yellow, black icon and text, scale 1.04 (same timing as the tiles).
  */
 @Composable
-fun NavChip(state: FocusScreenState, index: Int, glyph: String, label: String, modifier: Modifier = Modifier) {
+fun NavChip(state: FocusScreenState, index: Int, glyph: String, label: String, modifier: Modifier = Modifier, iconOnly: Boolean = false) {
     val ink = rememberFocusInk(state, index)
     Row(
-        modifier.height(60.dp).focusFill(state, index, ink).padding(horizontal = 26.dp),
+        modifier.height(60.dp).focusFill(state, index, ink).padding(horizontal = if (iconOnly) 18.dp else 26.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         GlyphDraw(glyph, ink.ink, size = 34.dp)
-        TDraw(label, SwissType.Button, ink.ink, maxLines = 1)
+        if (!iconOnly) TDraw(label, SwissType.Button, ink.ink, maxLines = 1)
     }
 }
 
